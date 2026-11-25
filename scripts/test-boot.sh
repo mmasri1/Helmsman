@@ -55,7 +55,9 @@ wait_for 'KP_cgroupfs_1' "kubelet really uses cgroupfs (kubepods) and containerd
 echo 'echo RO_$(touch /etc/.probe 2>/dev/null && echo writable || echo readonly)_$(awk '"'"'$2=="/"{o=$4} END{split(o,a,",");print a[1]}'"'"' /proc/mounts)' >&3
 wait_for 'RO_readonly_ro' "root filesystem is mounted read-only"
 echo 'echo VAR_$(awk '"'"'$2=="/var"{split($4,a,",");print $1"_"a[1]}'"'"' /proc/mounts)_$(blkid -L helmsman-data)' >&3
-wait_for 'VAR_/dev/vda2_rw_/dev/vda2' "/var is the helmsman-data partition, read-write"
+wait_for 'VAR_/dev/vda4_rw_/dev/vda4' "/var is the helmsman-data partition, read-write"
+echo 'echo SLOT_$(grep -o "helmsman\.slot=[ab]" /proc/cmdline)_$(awk '"'"'$2=="/"{print $1}'"'"' /proc/mounts | tail -1)_$(cat /etc/helmsman-release | sed -n "s/^NAME=//p")' >&3
+wait_for 'SLOT_helmsman.slot=a_/dev/vda2_Helmsman' "booted slot A (vda2) through the A/B boot loader"
 echo 'echo RESOLV_$(readlink /etc/resolv.conf)_$(grep -c nameserver /run/resolv.conf)' >&3
 wait_for 'RESOLV_/run/resolv.conf_[1-9]' "DHCP wrote DNS to /run/resolv.conf"
 # Persistence: leave a token in /var, reboot, and read it back on the second boot.

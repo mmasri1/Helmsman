@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
 # Pack build/rootfs into a BIOS/MBR bootable raw image: build/helmsman.img
-# Layout: p1 helmsman-root (the OS, mounted read-only), p2 helmsman-data (/var, read-write).
+# Layout (A/B, see helmsman-update):
+#   p1 helmsman-boot    GRUB and its environment block (which slot to boot)
+#   p2 helmsman-root-a  the OS, slot A, mounted read-only
+#   p3 helmsman-root-b  the OS, slot B, empty until the first update
+#   p4 helmsman-data    /var, read-write
+# It also writes the update payload: build/helmsman-root.ext4 (+ .sha256), the slot A
+# filesystem shrunk to fit, which `helmsman-update install` writes into the other slot.
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 cd "$(dirname "$0")/.."
 
 ROOTFS=build/rootfs
 IMG=build/helmsman.img
-SIZE=${SIZE:-3G}
-ROOT_SIZE=${ROOT_SIZE:-2048MiB}   # the rest of the image goes to the data partition
+PAYLOAD=build/helmsman-root.ext4
+SIZE=${SIZE:-4G}
+BOOT_MIB=${BOOT_MIB:-64}
+SLOT_MIB=${SLOT_MIB:-1280}      # each root slot; the rest of the image goes to the data partition
+VERSION=${HELMSMAN_VERSION:-$(date -u +%Y%m%d)-$(git rev-parse --short HEAD 2>/dev/null || echo local)}
 MNT=build/mnt
 # Optional: a join.env (SERVER, TOKEN, CA_HASH, ...; see helmsman-join) seeded onto the data
 # partition, so every machine booted from this image joins the cluster on its first boot.
@@ -24,29 +33,42 @@ fi
 LOOP=
 cleanup() {
   set +e
-  for m in dev/pts dev proc sys var; do sudo umount "$MNT/$m" 2>/dev/null; done
+  for m in dev/pts dev proc sys var mnt; do sudo umount "$MNT/$m" 2>/dev/null; done
   sudo umount "$MNT" 2>/dev/null
   [ -n "$LOOP" ] && sudo losetup -d "$LOOP"
 }
 trap cleanup EXIT
 
-rm -f "$IMG"; truncate -s "$SIZE" "$IMG"
+rm -f "$IMG" "$PAYLOAD" "$PAYLOAD.sha256"; truncate -s "$SIZE" "$IMG"
+a=$((1 + BOOT_MIB)); b=$((a + SLOT_MIB)); d=$((b + SLOT_MIB))
 sudo parted -s "$IMG" mklabel msdos \
-  mkpart primary ext4 1MiB "$ROOT_SIZE" set 1 boot on \
-  mkpart primary ext4 "$ROOT_SIZE" 100%
+  mkpart primary ext2 1MiB "${a}MiB" set 1 boot on \
+  mkpart primary ext4 "${a}MiB" "${b}MiB" \
+  mkpart primary ext4 "${b}MiB" "${d}MiB" \
+  mkpart primary ext4 "${d}MiB" 100%
 LOOP=$(sudo losetup --find --show --partscan "$IMG")
-sudo mkfs.ext4 -q -L helmsman-root "${LOOP}p1"
-sudo mkfs.ext4 -q -L helmsman-data "${LOOP}p2"
-UUID=$(sudo blkid -s UUID -o value "${LOOP}p1")
+# GRUB rewrites its environment block in place, which it can do on plain ext2.
+sudo mkfs.ext2 -q -L helmsman-boot "${LOOP}p1"
+sudo mkfs.ext4 -q -L helmsman-root-a "${LOOP}p2"
+sudo mkfs.ext4 -q -L helmsman-root-b "${LOOP}p3"
+sudo mkfs.ext4 -q -L helmsman-data "${LOOP}p4"
+# The kernel finds its root by MBR partition id (disk signature + partition number), so the
+# same root filesystem boots from either slot and updates never depend on labels.
+PTUUID=$(sudo blkid -s PTUUID -o value "$LOOP")
 
 # The image's /var is seeded onto the data partition; the root keeps an empty mount point.
-mkdir -p "$MNT"; sudo mount "${LOOP}p1" "$MNT"
-sudo mkdir "$MNT/var"; sudo mount "${LOOP}p2" "$MNT/var"
+mkdir -p "$MNT"; sudo mount "${LOOP}p2" "$MNT"
+sudo mkdir "$MNT/var"; sudo mount "${LOOP}p4" "$MNT/var"
 sudo cp -a "$ROOTFS"/. "$MNT"/
 sudo tee "$MNT/etc/fstab" >/dev/null <<F
-UUID=$UUID / ext4 ro,errors=remount-ro 0 1
+# / is slot A or B, picked by the boot loader (see helmsman-update), and stays read-only.
 LABEL=helmsman-data /var ext4 rw,errors=remount-ro 0 2
 F
+sudo tee "$MNT/etc/helmsman-release" >/dev/null <<R
+NAME=Helmsman
+VERSION=$VERSION
+BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+R
 if [ -n "$JOIN_ENV" ]; then
   sudo install -d -m 0755 "$MNT/var/lib/helmsman"
   sudo install -m 0600 -o 0 -g 0 "$JOIN_ENV" "$MNT/var/lib/helmsman/join.env"
@@ -55,19 +77,58 @@ fi
 
 sudo mount --bind /dev "$MNT/dev"; sudo mount -t devpts devpts "$MNT/dev/pts"
 sudo mount -t proc proc "$MNT/proc"; sudo mount -t sysfs sys "$MNT/sys"
-sudo mkdir -p "$MNT/etc/default/grub.d"
-sudo tee "$MNT/etc/default/grub.d/helmsman.cfg" >/dev/null <<'G'
-GRUB_TIMEOUT=1
-GRUB_CMDLINE_LINUX="console=ttyS0,115200n8 console=tty0"
-GRUB_TERMINAL="serial console"
-GRUB_SERIAL_COMMAND="serial --speed=115200"
-GRUB_DISABLE_OS_PROBER=true
+sudo chroot "$MNT" env DEBIAN_FRONTEND=noninteractive sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends grub-pc >/dev/null'
+# GRUB lives on the boot partition, not in a slot: one boot loader picks between both slots.
+sudo mount "${LOOP}p1" "$MNT/mnt"
+sudo chroot "$MNT" grub-install --target=i386-pc --boot-directory=/mnt \
+  --modules="part_msdos ext2 regexp loadenv test" "$LOOP"
+sudo tee "$MNT/mnt/grub/grub.cfg" >/dev/null <<G
+# Helmsman A/B boot. Written by make-image.sh; helmsman-update only edits grubenv:
+#   slot=a|b      the slot that boots by default (the last one marked good)
+#   try_slot=a|b  boot this slot once; cleared before booting it, so a trial that never
+#                 gets marked good (panic, hang + reset, failed health check) falls back.
+serial --speed=115200
+terminal_input serial console
+terminal_output serial console
+set timeout=1
+load_env
+if [ "\$slot" != "b" ]; then set slot=a; fi
+set boot_slot=\$slot
+if [ "\$try_slot" = "a" ]; then set boot_slot=a; fi
+if [ "\$try_slot" = "b" ]; then set boot_slot=b; fi
+if [ -n "\$try_slot" ]; then
+  set try_slot=
+  save_env try_slot
+fi
+set default=\$boot_slot
+set disk=hd0
+regexp --set=1:disk '^([^,]+),' "\$root"
+menuentry 'Helmsman (slot A)' --id a {
+  linux (\$disk,msdos2)/vmlinuz root=PARTUUID=$PTUUID-02 ro helmsman.slot=a panic=10 quiet console=ttyS0,115200n8 console=tty0
+  initrd (\$disk,msdos2)/initrd.img
+}
+menuentry 'Helmsman (slot B)' --id b {
+  linux (\$disk,msdos3)/vmlinuz root=PARTUUID=$PTUUID-03 ro helmsman.slot=b panic=10 quiet console=ttyS0,115200n8 console=tty0
+  initrd (\$disk,msdos3)/initrd.img
+}
 G
-sudo chroot "$MNT" env DEBIAN_FRONTEND=noninteractive sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends grub-pc >/dev/null' 
-sudo chroot "$MNT" grub-install --target=i386-pc --modules="part_msdos ext2" "$LOOP"
-sudo chroot "$MNT" update-grub
+sudo chroot "$MNT" grub-editenv /mnt/grub/grubenv create
+sudo chroot "$MNT" grub-editenv /mnt/grub/grubenv set slot=a
+sudo umount "$MNT/mnt"
 sudo chroot "$MNT" apt-get clean
 sudo rm -rf "$MNT"/var/lib/apt/lists/*
 # Last, now that nothing in the chroot needs DNS: resolv.conf lives in /run (dhclient-script follows the symlink).
 sudo ln -sfn /run/resolv.conf "$MNT/etc/resolv.conf"
-echo "image ready: $IMG ($(du -h "$IMG" | cut -f1) used of $SIZE)"
+
+# Update payload: slot A as it is now (its /var is an empty mount point), shrunk to fit.
+for m in dev/pts dev proc sys var; do sudo umount "$MNT/$m"; done
+sudo umount "$MNT"
+sudo dd if="${LOOP}p2" of="$PAYLOAD" bs=4M conv=sparse status=none
+sudo chown "$(id -u):$(id -g)" "$PAYLOAD"
+e2fsck -fy "$PAYLOAD" >/dev/null || [ $? -le 1 ]
+resize2fs -M "$PAYLOAD" 2>/dev/null
+e2label "$PAYLOAD" helmsman-root
+tune2fs -U random "$PAYLOAD" >/dev/null   # never share a UUID with slot A
+(cd build && sha256sum "${PAYLOAD##*/}" > "${PAYLOAD##*/}.sha256")
+echo "image ready: $IMG ($(du -h "$IMG" | cut -f1) used of $SIZE), version $VERSION"
+echo "update payload: $PAYLOAD ($(du -h --apparent-size "$PAYLOAD" | cut -f1)), $(cut -c1-16 "$PAYLOAD.sha256")..."
