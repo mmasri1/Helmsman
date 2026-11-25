@@ -111,5 +111,25 @@ if upd install "http://127.0.0.1:$PORT/v4.ext4" --no-reboot; then ok "install v4
 check "download verified and removed" 'grep -q "sha256 verified" "$T/out" && [ ! -e "$T/root/var/lib/helmsman/update/payload.ext4" ]'
 check "slot B holds v4, next boot tries it" '[ "$(st SLOT_B | cut -d" " -f1)$(st NEXT)" = v4b ]'
 
+# Health gate (the helmsman-health service): v4 in B is on trial now.
+boot b
+mkdir -p "$T/root/var/lib/helmsman"; printf 'HEALTH_TIMEOUT=1\n' > "$T/root/var/lib/helmsman/update.conf"
+rm -f "$T/rebooted"
+HELMSMAN_HEALTH_CHECK=false HELMSMAN_HEALTH_INTERVAL=0.2 upd health
+check "health: unhealthy trial reboots after HEALTH_TIMEOUT" '[ -e "$T/rebooted" ] && grep -q "did not become healthy in 1s; going back to slot a" "$T/out"'
+check "health: default is still A" '[ "$(st DEFAULT)" = a ]'
+boot a; rm -f "$T/rebooted"
+HELMSMAN_HEALTH_CHECK=false upd health
+check "health: a normal boot checks nothing and never reboots" '[ ! -e "$T/rebooted" ] && grep -q "nothing to check" "$T/out"'
+upd install "$T/www/v4.ext4" --no-reboot; boot b
+printf '#!/bin/sh\nn=$(cat %s/n 2>/dev/null || echo 0); echo $((n+1)) > %s/n; [ $n -ge 2 ]\n' "$T" "$T" > "$T/flaky"
+HELMSMAN_HEALTH_CHECK="sh $T/flaky" HELMSMAN_HEALTH_INTERVAL=0.1 timeout 20 sh "$UPD" health > "$T/out" 2>&1
+check "health: a trial that becomes healthy is marked good" '[ "$(st DEFAULT)$(st TRIAL)" = bno ] && [ ! -e "$T/rebooted" ]'
+check "health: it waited for the check to pass (3 tries)" '[ "$(cat "$T/n")" = 3 ]'
+printf 'HEALTH_TIMEOUT=$(reboot)\n' > "$T/root/var/lib/helmsman/update.conf"
+boot b; upd install "$T/v3.ext4" --no-reboot; boot a
+HELMSMAN_HEALTH_CHECK=true upd health
+check "health: update.conf is read as data, not run" '[ ! -e "$T/rebooted" ] && grep -q "up to 600s" "$T/out"'
+
 echo "$pass passed, $failed failed"
 [ "$failed" -eq 0 ] && echo PASS
