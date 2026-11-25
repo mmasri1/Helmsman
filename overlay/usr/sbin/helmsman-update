@@ -1,0 +1,199 @@
+#!/bin/sh
+# helmsman-update: A/B updates of the read-only OS, with fallback.
+#
+#   helmsman-update status
+#   helmsman-update install SOURCE [--sha256 HEX] [--no-reboot]   # SOURCE: payload file or http(s) URL
+#   helmsman-update mark-good                 # keep the slot this boot is trying
+#   helmsman-update rollback [--no-reboot]    # boot the other slot from now on
+#
+# The disk has two root slots (A = partition 2, B = partition 3) and GRUB on partition 1.
+# GRUB's environment block holds `slot` (what boots by default) and `try_slot` (boot this
+# one once). install writes a root filesystem image into the slot that is not running and
+# sets try_slot; GRUB clears try_slot as it boots it, so unless that boot is marked good
+# the next boot is the old slot again. /var, the data partition, is shared by both slots.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# Test hooks: HELMSMAN_ROOT prefixes state paths; HELMSMAN_CMDLINE, HELMSMAN_SLOT_A/B and
+# HELMSMAN_GRUBENV stand in for /proc/cmdline, the slot partitions and the boot partition.
+R=${HELMSMAN_ROOT-}
+CMDLINE=${HELMSMAN_CMDLINE:-/proc/cmdline}
+WORK=$R/var/lib/helmsman/update
+LOG=$R/var/log/helmsman-update.log
+REBOOT=${HELMSMAN_REBOOT:-reboot}
+BOOT_MNT=/run/helmsman/boot
+
+die() { echo "helmsman-update: $*" >&2; exit 1; }
+say() {
+  echo "helmsman-update: $*"
+  { mkdir -p "${LOG%/*}" && echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$LOG"; } 2>/dev/null || true
+}
+usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+other() { if [ "$1" = a ]; then echo b; else echo a; fi; }
+
+booted_slot() {
+  s=$(tr ' ' '\n' < "$CMDLINE" | sed -n 's/^helmsman\.slot=\([ab]\)$/\1/p' | tail -1)
+  [ -n "$s" ] || die "not booted through the Helmsman A/B boot loader (no helmsman.slot= on the kernel command line)"
+  echo "$s"
+}
+
+# Partition N of the disk we booted from, found through root=PARTUUID=<disk id>-0N.
+disk_part() {
+  pu=$(tr ' ' '\n' < "$CMDLINE" | sed -n 's/^root=PARTUUID=//p' | tail -1)
+  [ -n "$pu" ] || die "no root=PARTUUID= on the kernel command line"
+  root=$(blkid -o device -t "PARTUUID=$pu" | head -1)
+  [ -n "$root" ] || die "cannot find the root partition PARTUUID=$pu"
+  echo "${root%[0-9]}$1"
+}
+slot_dev() {
+  case $1 in
+    a) [ -n "${HELMSMAN_SLOT_A-}" ] && { echo "$HELMSMAN_SLOT_A"; return; }; disk_part 2 ;;
+    b) [ -n "${HELMSMAN_SLOT_B-}" ] && { echo "$HELMSMAN_SLOT_B"; return; }; disk_part 3 ;;
+  esac
+}
+dev_size() { if [ -b "$1" ]; then blockdev --getsize64 "$1"; else stat -c %s "$1"; fi; }
+
+# GRUB environment: on the boot partition, mounted only while we use it.
+ENVF=
+boot_open() { # ro|rw
+  if [ -n "${HELMSMAN_GRUBENV-}" ]; then ENVF=$HELMSMAN_GRUBENV; return; fi
+  dev=$(disk_part 1)
+  mkdir -p "$BOOT_MNT"
+  mountpoint -q "$BOOT_MNT" && umount "$BOOT_MNT"
+  mount -t ext2 -o "$1" "$dev" "$BOOT_MNT" || die "cannot mount the boot partition $dev"
+  trap 'umount "$BOOT_MNT" 2>/dev/null || true' EXIT
+  ENVF=$BOOT_MNT/grub/grubenv
+}
+env_get() { grub-editenv "$ENVF" list | sed -n "s/^$1=//p"; }
+env_set() { grub-editenv "$ENVF" set "$@" || die "cannot write $ENVF"; }
+default_slot() { s=$(env_get slot); [ "$s" = b ] && echo b || echo a; }
+
+# A Helmsman root filesystem, read straight from the device or image file (never mounted).
+fs_has() { debugfs -R "stat $2" "$1" 2>&1 | grep -q 'Inode:'; }
+is_os() { for f in /etc/helmsman-release /usr/sbin/init /vmlinuz /initrd.img; do fs_has "$1" "$f" || return 1; done; }
+version_of() {
+  v=$(debugfs -R 'cat /etc/helmsman-release' "$1" 2>/dev/null | sed -n 's/^VERSION=//p')
+  if [ -n "$v" ] && is_os "$1"; then echo "$v"; else echo empty; fi
+}
+
+lock() {
+  mkdir -p "$R/run"
+  exec 9> "$R/run/helmsman-update.lock"
+  flock -n 9 || die "another helmsman-update is running"
+}
+maybe_reboot() { # no_reboot-flag message
+  if [ -n "$1" ]; then say "$2 (reboot when ready)"; else say "$2; rebooting"; sync; $REBOOT; fi
+}
+
+cmd_status() {
+  booted=$(booted_slot); boot_open ro
+  def=$(default_slot); try=$(env_get try_slot)
+  echo "BOOTED=$booted"
+  echo "DEFAULT=$def"
+  if [ "$booted" != "$def" ]; then echo "TRIAL=yes"; else echo "TRIAL=no"; fi
+  echo "NEXT=${try:-$def}"
+  for s in a b; do
+    dev=$(slot_dev $s)
+    echo "SLOT_$(echo $s | tr ab AB)=$(version_of "$dev") $dev"
+  done
+}
+
+cmd_install() {
+  src= want= no_reboot=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --sha256) want=${2-}; shift 2 ;;
+      --no-reboot) no_reboot=1; shift ;;
+      -*) die "unknown argument: $1" ;;
+      *) [ -z "$src" ] || die "only one SOURCE"; src=$1; shift ;;
+    esac
+  done
+  [ -n "$src" ] || usage
+  lock
+  booted=$(booted_slot); boot_open rw
+  def=$(default_slot)
+  [ "$booted" = "$def" ] || die "this boot is a trial of slot $booted: run mark-good (or reboot to go back to slot $def) first"
+  target=$(other "$booted"); dev=$(slot_dev "$target")
+  grep -q "^$dev " /proc/mounts && die "slot $target ($dev) is mounted"
+
+  # 1. Fetch. Downloads must be verified: --sha256, or SOURCE.sha256 next to the payload.
+  file=$src fetched=
+  case $src in
+    http://*|https://*)
+      mkdir -p "$WORK"; file=$WORK/payload.ext4; fetched=1
+      trap 'rm -f "$WORK/payload.ext4" "$WORK/payload.part"; umount "$BOOT_MNT" 2>/dev/null || true' EXIT
+      if [ -z "$want" ]; then
+        want=$(curl -fsSL --max-time 30 "$src.sha256" 2>/dev/null | head -1 | cut -d' ' -f1)
+        [ -n "$want" ] || die "no --sha256 given and no $src.sha256: refusing an unverified download"
+      fi
+      say "downloading $src"
+      curl -fSL --retry 3 --connect-timeout 20 -o "$WORK/payload.part" "$src" || die "download of $src failed"
+      mv "$WORK/payload.part" "$file" ;;
+    *)
+      [ -f "$file" ] || die "no such payload: $file"
+      if [ -z "$want" ] && [ -f "$file.sha256" ]; then want=$(head -1 "$file.sha256" | cut -d' ' -f1); fi ;;
+  esac
+
+  # 2. Verify: checksum, then that it is a Helmsman root filesystem that fits the slot.
+  if [ -n "$want" ]; then
+    echo "$want" | grep -Eq '^[0-9a-fA-F]{64}$' || die "--sha256 must be 64 hex chars"
+    got=$(sha256sum "$file" | cut -d' ' -f1)
+    [ "$got" = "$(echo "$want" | tr 'A-F' 'a-f')" ] || die "sha256 mismatch: expected $want, got $got"
+    say "payload sha256 verified ($got)"
+  else
+    say "warning: $file has no checksum (--sha256 or $file.sha256); not verified"
+  fi
+  dumpe2fs -h "$file" 2>/dev/null | grep -q '^Filesystem magic number: *0xEF53' || die "payload is not an ext4 filesystem image"
+  is_os "$file" || die "payload is not a Helmsman root filesystem (needs /etc/helmsman-release, /usr/sbin/init, /vmlinuz, /initrd.img)"
+  need=$(dev_size "$file") have=$(dev_size "$dev")
+  [ "$need" -le "$have" ] || die "payload ($need bytes) does not fit slot $target ($have bytes)"
+  ver=$(version_of "$file")
+
+  # 3. Write the inactive slot. GRUB still boots the current slot until try_slot is set,
+  #    so a power cut here only leaves a half-written slot that nothing boots.
+  say "writing $ver to slot $target ($dev)"
+  dd if="$file" of="$dev" bs=4M conv=fsync,notrunc status=none || die "write to $dev failed"
+  e2fsck -fy "$dev" >/dev/null 2>&1 || [ $? -le 1 ] || die "slot $target fails fsck after writing"
+  resize2fs "$dev" >/dev/null 2>&1 || die "cannot grow the filesystem to fill slot $target"
+  e2label "$dev" "helmsman-root-$target"
+  tune2fs -U random "$dev" >/dev/null   # both slots may come from one payload; keep UUIDs unique
+  [ "$(version_of "$dev")" = "$ver" ] || die "slot $target does not read back as $ver"
+  [ -z "$fetched" ] || rm -f "$file"
+
+  # 4. Boot it once.
+  env_set "try_slot=$target"
+  maybe_reboot "$no_reboot" "slot $target ($ver) will be tried on the next boot; slot $booted stays the default until it is marked good"
+}
+
+cmd_mark_good() {
+  lock
+  booted=$(booted_slot); boot_open rw
+  if [ "$(default_slot)" = "$booted" ] && [ -z "$(env_get try_slot)" ]; then
+    echo "helmsman-update: slot $booted is already the default"; return
+  fi
+  env_set "slot=$booted" "try_slot="
+  say "slot $booted ($(version_of "$(slot_dev "$booted")")) marked good; it is the default now"
+}
+
+cmd_rollback() {
+  no_reboot=
+  case ${1-} in --no-reboot) no_reboot=1 ;; '') ;; *) die "unknown argument: $1" ;; esac
+  lock
+  booted=$(booted_slot); boot_open rw
+  target=$(other "$booted"); dev=$(slot_dev "$target")
+  ver=$(version_of "$dev")
+  [ "$ver" != empty ] || die "slot $target ($dev) holds no Helmsman OS to roll back to"
+  env_set "slot=$target" "try_slot="
+  maybe_reboot "$no_reboot" "rolled back: slot $target ($ver) is the default now"
+}
+
+[ $# -gt 0 ] || usage
+cmd=$1; shift
+case $cmd in
+  status) cmd_status ;;
+  install) cmd_install "$@" ;;
+  mark-good) cmd_mark_good ;;
+  rollback) cmd_rollback "$@" ;;
+  -h|--help|help) usage ;;
+  *) die "unknown command: $cmd" ;;
+esac
