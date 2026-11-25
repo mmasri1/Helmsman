@@ -5,12 +5,14 @@
 #   helmsman-update install SOURCE [--sha256 HEX] [--no-reboot]   # SOURCE: payload file or http(s) URL
 #   helmsman-update mark-good                 # keep the slot this boot is trying
 #   helmsman-update rollback [--no-reboot]    # boot the other slot from now on
+#   helmsman-update health                    # run at boot: commit a trial once healthy, else reboot back
 #
 # The disk has two root slots (A = partition 2, B = partition 3) and GRUB on partition 1.
 # GRUB's environment block holds `slot` (what boots by default) and `try_slot` (boot this
 # one once). install writes a root filesystem image into the slot that is not running and
 # sets try_slot; GRUB clears try_slot as it boots it, so unless that boot is marked good
-# the next boot is the old slot again. /var, the data partition, is shared by both slots.
+# (by the helmsman-health service once containerd and the kubelet are healthy) the next
+# boot is the old slot again. /var, the data partition, is shared by both slots.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -19,6 +21,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 R=${HELMSMAN_ROOT-}
 CMDLINE=${HELMSMAN_CMDLINE:-/proc/cmdline}
 WORK=$R/var/lib/helmsman/update
+CONF=$R/var/lib/helmsman/update.conf
 LOG=$R/var/log/helmsman-update.log
 REBOOT=${HELMSMAN_REBOOT:-reboot}
 BOOT_MNT=/run/helmsman/boot
@@ -28,7 +31,7 @@ say() {
   echo "helmsman-update: $*"
   { mkdir -p "${LOG%/*}" && echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$LOG"; } 2>/dev/null || true
 }
-usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 other() { if [ "$1" = a ]; then echo b; else echo a; fi; }
 
 booted_slot() {
@@ -187,6 +190,31 @@ cmd_rollback() {
   maybe_reboot "$no_reboot" "rolled back: slot $target ($ver) is the default now"
 }
 
+conf() { # KEY default: KEY=VALUE from update.conf, never sourced
+  v=$(sed -n "s/^$1=\([0-9][0-9]*\)\$/\1/p" "$CONF" 2>/dev/null | tail -1)
+  echo "${v:-$2}"
+}
+healthy() {
+  if [ -n "${HELMSMAN_HEALTH_CHECK-}" ]; then sh -c "$HELMSMAN_HEALTH_CHECK"; return; fi
+  ctr version >/dev/null 2>&1 &&
+    curl -fs --max-time 5 http://127.0.0.1:10248/healthz 2>/dev/null | grep -q '^ok$'
+}
+cmd_health() {
+  booted=$(booted_slot); boot_open ro
+  def=$(default_slot)
+  [ -n "${HELMSMAN_GRUBENV-}" ] || { umount "$BOOT_MNT"; trap - EXIT; }
+  [ "$booted" != "$def" ] || { echo "helmsman-update: slot $booted is the default; nothing to check"; return; }
+  timeout=$(conf HEALTH_TIMEOUT 600) interval=${HELMSMAN_HEALTH_INTERVAL:-5}
+  say "trial boot of slot $booted: waiting up to ${timeout}s for containerd and the kubelet"
+  start=$(date +%s)
+  while [ $(( $(date +%s) - start )) -lt "$timeout" ]; do
+    if healthy; then cmd_mark_good; return; fi
+    sleep "$interval"
+  done
+  say "slot $booted did not become healthy in ${timeout}s; going back to slot $def"
+  sync; $REBOOT
+}
+
 [ $# -gt 0 ] || usage
 cmd=$1; shift
 case $cmd in
@@ -194,6 +222,7 @@ case $cmd in
   install) cmd_install "$@" ;;
   mark-good) cmd_mark_good ;;
   rollback) cmd_rollback "$@" ;;
+  health) cmd_health ;;
   -h|--help|help) usage ;;
   *) die "unknown command: $cmd" ;;
 esac

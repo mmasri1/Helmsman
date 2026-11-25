@@ -1,0 +1,7 @@
+#!/bin/sh
+exec 2>&1
+# Once per boot: if this boot is a trial of a freshly installed slot (helmsman-update),
+# keep it when containerd and the kubelet come up healthy, otherwise reboot into the
+# previous slot. On a normal boot it returns at once. Then idle, so s6 does not rerun it.
+helmsman-update health || echo "helmsman-health: health check failed to run ($?)"
+exec sleep infinity
