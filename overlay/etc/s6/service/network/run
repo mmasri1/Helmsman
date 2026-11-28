@@ -1,0 +1,32 @@
+#!/bin/sh
+exec 2>&1
+# DHCP on the first NIC, unless machine.conf (helmsman-config) gives a static address.
+iface=$(helmsman-config get INTERFACE)
+if [ -n "$iface" ]; then
+  while [ ! -e "/sys/class/net/$iface" ]; do echo "network: waiting for $iface"; sleep 2; done
+fi
+# The NIC name depends on the kernel/udev naming (eth0, ens3, enp0s3...): take the
+# first non-loopback interface instead of hard-coding one.
+while [ -z "$iface" ]; do
+  for d in /sys/class/net/*; do
+    n=${d##*/}; [ "$n" = lo ] || { iface=$n; break; }
+  done
+  [ -n "$iface" ] || sleep 1
+done
+
+addr=$(helmsman-config get ADDRESS)
+if [ -z "$addr" ]; then
+  exec dhclient -d -v "$iface"
+fi
+
+# Static: configure once, then stay up so s6 does not rerun this.
+gw=$(helmsman-config get GATEWAY)
+ip addr flush dev "$iface"
+ip link set "$iface" up
+ip addr add "$addr" dev "$iface" || { sleep 5; exit 1; }
+[ -z "$gw" ] || ip route replace default via "$gw" dev "$iface" || { sleep 5; exit 1; }
+: > /run/resolv.conf.new
+for s in $(helmsman-config get DNS | tr ',' ' '); do echo "nameserver $s" >> /run/resolv.conf.new; done
+mv /run/resolv.conf.new /run/resolv.conf
+echo "network: $iface static $addr${gw:+ via $gw}"
+exec sleep infinity
