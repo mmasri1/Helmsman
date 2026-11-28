@@ -15,6 +15,7 @@ Steering Debian toward Kubernetes. A tiny, read-only OS whose only job is to run
 ✅ Milestone 4: read-only root. `/` is mounted `ro` and never remounted; all mutable state lives on a separate data partition mounted at `/var`.
 ✅ Milestone 5: joining a cluster. `helmsman-join` takes a kubeadm bootstrap token and CA pin, and the kubelet switches to cluster mode (TLS bootstrap, webhook authn/authz). An image can carry the join settings so every machine joins on first boot.
 ✅ Milestone 6: A/B updates. Two root slots; `helmsman-update` writes a new OS into the slot that is not running and boots it once. The update is kept only if containerd and the kubelet come up healthy; otherwise the node reboots into the previous slot by itself.
+✅ Milestone 7: machine config. One image fits every machine: `helmsman-config` keeps each machine's host name, static or DHCP network, DNS, NTP servers and Kubernetes node labels and taints on the data partition, so they survive A/B updates.
 
 ## Joining a cluster
 On a kubeadm control plane, `kubeadm token create --print-join-command` prints a token and a CA pin. On the node:
@@ -68,15 +69,41 @@ helmsman-update status
 
 Each slot carries its version in `/etc/helmsman-release` (`HELMSMAN_VERSION` at build time, else date and git commit). `/var` is shared by both slots, so the node keeps its containers, kubelet state and cluster membership across updates. A hang that never panics is not caught yet: that needs a hardware watchdog.
 
+## Machine config
+Everything that differs between machines lives in `/var/lib/helmsman/machine.conf`, on the data partition, so the OS image stays identical and read-only and the settings survive A/B updates. It is `KEY=VALUE` data, never executed; `helmsman-config` validates every change.
+
+```sh
+helmsman-config set HOSTNAME=edge-7 ADDRESS=192.168.1.20/24 GATEWAY=192.168.1.1 DNS=192.168.1.1
+helmsman-config set NTP=pool.ntp.org NODE_LABELS=zone=a,disk=ssd NODE_TAINTS=dedicated=db:NoSchedule
+helmsman-config show      # what is in effect
+reboot                    # settings apply at boot
+```
+
+| Key | Effect | Default |
+|---|---|---|
+| `HOSTNAME` | host name, `/etc/hosts`, and the Kubernetes node name (unless `join.env` has `NODE_NAME`) | `helmsman`; the node is named after its MAC |
+| `INTERFACE` | the NIC to configure | the first non-loopback NIC |
+| `ADDRESS` | static IPv4 address with prefix, e.g. `192.168.1.20/24` | DHCP |
+| `GATEWAY`, `DNS` | default route and name servers (comma-separated), static only | none |
+| `NTP` | time servers for chrony (comma-separated); TLS needs a sane clock | none (no time sync) |
+| `NODE_LABELS` | kubelet `--node-labels`, `key=value,...` | none |
+| `NODE_TAINTS` | kubelet `--register-with-taints`, `key[=value]:Effect,...` | none |
+
+`helmsman-config set` and `unset` refuse invalid values and leave the file as it was; `helmsman-config check FILE` validates a file. A hand-edited file with bad lines still boots: those lines are ignored and `show` says which. Labels and taints are applied when the kubelet registers the node, so for an already registered node change them with `kubectl` too. To seed settings at build time (every machine from that image gets them):
+
+```sh
+MACHINE_CONF=machine.conf scripts/make-image.sh
+```
+
 ## Disk layout
 | Partition | Label | Mounted at | Mode | Holds |
 |---|---|---|---|---|
 | p1 | `helmsman-boot` | (only while updating) | rw | GRUB, its config and its environment block (`slot`, `try_slot`) |
 | p2 | `helmsman-root-a` | `/` when slot A runs | ro | the OS: kernel, `/etc` config (containerd, kubelet, s6 services) |
 | p3 | `helmsman-root-b` | `/` when slot B runs | ro | the other copy of the OS; empty until the first update |
-| p4 | `helmsman-data` | `/var` | rw | containerd images and snapshots, kubelet state and certificates, cluster join settings, update downloads and log, DHCP leases, logs |
+| p4 | `helmsman-data` | `/var` | rw | containerd images and snapshots, kubelet state and certificates, cluster join settings, machine config, update downloads and log, DHCP leases, logs |
 
-The kernel finds its root by MBR partition id (`root=PARTUUID=<disk id>-02` or `-03`), so slot labels never decide what boots. `/run`, `/tmp` and `/dev/shm` are tmpfs. `/etc/resolv.conf` is a symlink to `/run/resolv.conf`, written by dhclient (its script follows the symlink). Init runs `fsck` on the data partition before mounting it, and shutdown unmounts it cleanly. If the data partition is missing, `/var` falls back to a tmpfs and nothing persists. Image size is set with `SIZE` (default 4G) and each slot with `SLOT_MIB` (default 1280); the data partition gets the rest.
+The kernel finds its root by MBR partition id (`root=PARTUUID=<disk id>-02` or `-03`), so slot labels never decide what boots. `/run`, `/tmp` and `/dev/shm` are tmpfs. `/etc/resolv.conf` is a symlink to `/run/resolv.conf`, written by dhclient (its script follows the symlink) or, for a static address, by the network service. `/etc/hosts` is a symlink to `/run/hosts`, written at boot by `helmsman-config apply`. Init runs `fsck` on the data partition before mounting it, and shutdown unmounts it cleanly. If the data partition is missing, `/var` falls back to a tmpfs and nothing persists. Image size is set with `SIZE` (default 4G) and each slot with `SLOT_MIB` (default 1280); the data partition gets the rest.
 
 ```sh
 scripts/setup-host.sh     # install tooling
@@ -87,6 +114,8 @@ scripts/test-join.sh      # helmsman-join on the host against a fake API server 
 scripts/test-cluster-join.sh  # boot, join the fake API server from join.env, reboot (several minutes)
 scripts/test-update.sh    # helmsman-update on the host with file-backed slots (seconds)
 scripts/test-update-boot.sh   # update over HTTP, health-gated trial, broken update rolled back (several minutes)
+scripts/test-config.sh    # helmsman-config on the host (seconds)
+scripts/test-config-boot.sh   # host name, static network, NTP, node labels/taints, back to DHCP (several minutes)
 scripts/run-qemu.sh       # boot interactively on the serial console
 ```
 
