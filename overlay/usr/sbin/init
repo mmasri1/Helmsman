@@ -41,7 +41,8 @@ for c in $(cat /sys/fs/cgroup/cgroup.controllers); do
 done
 mount --make-rshared /
 
-hostname "$(cat /etc/hostname)"
+# Per-machine settings from /var (helmsman-config): host name and /run/hosts.
+helmsman-config apply || hostname "$(cat /etc/hostname)"
 ip link set lo up
 
 # Service tree lives in tmpfs so it is writable even with a read-only root.

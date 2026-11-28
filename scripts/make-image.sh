@@ -22,6 +22,9 @@ MNT=build/mnt
 # Optional: a join.env (SERVER, TOKEN, CA_HASH, ...; see helmsman-join) seeded onto the data
 # partition, so every machine booted from this image joins the cluster on its first boot.
 JOIN_ENV=${JOIN_ENV:-}
+# Optional: a machine.conf (HOSTNAME, ADDRESS, NTP, NODE_LABELS, ...; see helmsman-config)
+# seeded onto the data partition. Checked here so a typo fails the build, not the boot.
+MACHINE_CONF=${MACHINE_CONF:-}
 
 [ -d "$ROOTFS" ] || { echo "run scripts/build-rootfs.sh first" >&2; exit 1; }
 if [ -n "$JOIN_ENV" ]; then
@@ -29,6 +32,11 @@ if [ -n "$JOIN_ENV" ]; then
     grep -q "^$k=" "$JOIN_ENV" || { echo "JOIN_ENV $JOIN_ENV has no $k=" >&2; exit 1; }
   done
   grep -q '^NODE_NAME=' "$JOIN_ENV" && echo "note: NODE_NAME in $JOIN_ENV gives every machine from this image the same node name" >&2
+fi
+if [ -n "$MACHINE_CONF" ]; then
+  sh overlay/usr/sbin/helmsman-config check "$MACHINE_CONF" || exit 1
+  grep -q '^[[:space:]]*\(HOSTNAME\|ADDRESS\)=' "$MACHINE_CONF" \
+    && echo "note: HOSTNAME/ADDRESS in $MACHINE_CONF are the same on every machine from this image" >&2
 fi
 LOOP=
 cleanup() {
@@ -73,6 +81,11 @@ if [ -n "$JOIN_ENV" ]; then
   sudo install -d -m 0755 "$MNT/var/lib/helmsman"
   sudo install -m 0600 -o 0 -g 0 "$JOIN_ENV" "$MNT/var/lib/helmsman/join.env"
   echo "seeded join.env: the node joins $(sed -n 's/^SERVER=//p' "$JOIN_ENV") on first boot"
+fi
+if [ -n "$MACHINE_CONF" ]; then
+  sudo install -d -m 0755 "$MNT/var/lib/helmsman"
+  sudo install -m 0644 -o 0 -g 0 "$MACHINE_CONF" "$MNT/var/lib/helmsman/machine.conf"
+  echo "seeded machine.conf: $(grep -cE '^[A-Z_]+=' "$MACHINE_CONF") setting(s)"
 fi
 
 sudo mount --bind /dev "$MNT/dev"; sudo mount -t devpts devpts "$MNT/dev/pts"
@@ -119,6 +132,8 @@ sudo chroot "$MNT" apt-get clean
 sudo rm -rf "$MNT"/var/lib/apt/lists/*
 # Last, now that nothing in the chroot needs DNS: resolv.conf lives in /run (dhclient-script follows the symlink).
 sudo ln -sfn /run/resolv.conf "$MNT/etc/resolv.conf"
+# /etc/hosts names this machine, whose HOSTNAME comes from /var: helmsman-config writes /run/hosts at boot.
+sudo ln -sfn /run/hosts "$MNT/etc/hosts"
 
 # Update payload: slot A as it is now (its /var is an empty mount point), shrunk to fit.
 for m in dev/pts dev proc sys var; do sudo umount "$MNT/$m"; done
