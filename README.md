@@ -14,6 +14,7 @@ Steering Debian toward Kubernetes. A tiny, read-only OS whose only job is to run
 ✅ Milestone 3: containerd + runc and a pinned kubelet run as s6 services, both on the cgroupfs driver (no systemd), with the kernel prerequisites checked at boot (`helmsman-kernel-check`).
 ✅ Milestone 4: read-only root. `/` is mounted `ro` and never remounted; all mutable state lives on a separate data partition mounted at `/var`.
 ✅ Milestone 5: joining a cluster. `helmsman-join` takes a kubeadm bootstrap token and CA pin, and the kubelet switches to cluster mode (TLS bootstrap, webhook authn/authz). An image can carry the join settings so every machine joins on first boot.
+✅ Milestone 6: A/B updates. Two root slots; `helmsman-update` writes a new OS into the slot that is not running and boots it once. The update is kept only if containerd and the kubelet come up healthy; otherwise the node reboots into the previous slot by itself.
 
 ## Joining a cluster
 On a kubeadm control plane, `kubeadm token create --print-join-command` prints a token and a CA pin. On the node:
@@ -44,21 +45,48 @@ JOIN_ENV=join.env scripts/make-image.sh
 
 The file lands on the data partition (`/var/lib/helmsman/join.env`, mode 600) and the kubelet service runs `helmsman-join --from-env` on boot until it succeeds. It is read as `KEY=VALUE` data, never executed. Bootstrap tokens expire (24h by default), so make a longer-lived one for images: `kubeadm token create --ttl 0` or a TTL of your choice.
 
+## Updating
+Every image build also writes an update payload: `build/helmsman-root.ext4` (the root filesystem, shrunk to fit) and its `.sha256`. Serve both over HTTP and, on a node:
+
+```sh
+helmsman-update install https://updates.example/helmsman-root.ext4   # fetches .sha256 next to it, or pass --sha256 HEX
+helmsman-update status
+```
+
+1. The payload is downloaded to `/var`, its checksum verified, and checked to be a Helmsman root that fits the slot. Downloads without a checksum are refused.
+2. It is written to the slot that is not running (B if you run A), grown to fill it and relabelled. The running slot is never touched, so a power cut mid-write only leaves a half-written slot that nothing boots.
+3. GRUB is told to try that slot once (`try_slot` in its environment block), and the node reboots.
+4. GRUB clears `try_slot` as it boots the new slot. The `helmsman-health` service waits for containerd and the kubelet's `/healthz` and, once both answer, marks the slot good: it becomes the default.
+5. If they never get healthy (default 10 minutes, `HEALTH_TIMEOUT=<seconds>` in `/var/lib/helmsman/update.conf`), it reboots, and since `try_slot` is already gone GRUB boots the old slot. A kernel panic reboots too (`panic=10`) and lands in the same place.
+
+| Command | Does |
+|---|---|
+| `helmsman-update status` | booted slot, default slot, whether this boot is a trial, next boot, version in each slot |
+| `helmsman-update install SOURCE [--sha256 HEX] [--no-reboot]` | install a payload from a file or http(s) URL into the other slot and try it |
+| `helmsman-update mark-good` | keep the running slot (what the health gate does) |
+| `helmsman-update rollback [--no-reboot]` | make the other slot the default again |
+
+Each slot carries its version in `/etc/helmsman-release` (`HELMSMAN_VERSION` at build time, else date and git commit). `/var` is shared by both slots, so the node keeps its containers, kubelet state and cluster membership across updates. A hang that never panics is not caught yet: that needs a hardware watchdog.
+
 ## Disk layout
 | Partition | Label | Mounted at | Mode | Holds |
 |---|---|---|---|---|
-| p1 | `helmsman-root` | `/` | ro | the OS, `/etc` config (containerd, kubelet, s6 services) |
-| p2 | `helmsman-data` | `/var` | rw | containerd images and snapshots, kubelet state and certificates, cluster join settings, DHCP leases, logs |
+| p1 | `helmsman-boot` | (only while updating) | rw | GRUB, its config and its environment block (`slot`, `try_slot`) |
+| p2 | `helmsman-root-a` | `/` when slot A runs | ro | the OS: kernel, `/etc` config (containerd, kubelet, s6 services) |
+| p3 | `helmsman-root-b` | `/` when slot B runs | ro | the other copy of the OS; empty until the first update |
+| p4 | `helmsman-data` | `/var` | rw | containerd images and snapshots, kubelet state and certificates, cluster join settings, update downloads and log, DHCP leases, logs |
 
-`/run`, `/tmp` and `/dev/shm` are tmpfs. `/etc/resolv.conf` is a symlink to `/run/resolv.conf`, written by dhclient (its script follows the symlink). Init runs `fsck` on the data partition before mounting it, and shutdown unmounts it cleanly. If the data partition is missing, `/var` falls back to a tmpfs and nothing persists. Image size is set with `SIZE` (default 3G) and `ROOT_SIZE` (default 2048MiB); the data partition gets the rest.
+The kernel finds its root by MBR partition id (`root=PARTUUID=<disk id>-02` or `-03`), so slot labels never decide what boots. `/run`, `/tmp` and `/dev/shm` are tmpfs. `/etc/resolv.conf` is a symlink to `/run/resolv.conf`, written by dhclient (its script follows the symlink). Init runs `fsck` on the data partition before mounting it, and shutdown unmounts it cleanly. If the data partition is missing, `/var` falls back to a tmpfs and nothing persists. Image size is set with `SIZE` (default 4G) and each slot with `SLOT_MIB` (default 1280); the data partition gets the rest.
 
 ```sh
 scripts/setup-host.sh     # install tooling
 scripts/build-rootfs.sh   # debootstrap minbase -> build/rootfs
-scripts/make-image.sh     # BIOS/MBR raw image -> build/helmsman.img
+scripts/make-image.sh     # BIOS/MBR A/B image -> build/helmsman.img, update payload -> build/helmsman-root.ext4
 scripts/test-boot.sh      # headless boot + reboot check (no KVM, so several minutes)
 scripts/test-join.sh      # helmsman-join on the host against a fake API server (seconds)
 scripts/test-cluster-join.sh  # boot, join the fake API server from join.env, reboot (several minutes)
+scripts/test-update.sh    # helmsman-update on the host with file-backed slots (seconds)
+scripts/test-update-boot.sh   # update over HTTP, health-gated trial, broken update rolled back (several minutes)
 scripts/run-qemu.sh       # boot interactively on the serial console
 ```
 
