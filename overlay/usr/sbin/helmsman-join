@@ -60,6 +60,10 @@ echo "$TOKEN" | grep -Eq '^[a-z0-9]{6}\.[a-z0-9]{16}$' || die "--token must look
 echo "$CA_HASH" | grep -Eq '^sha256:[0-9a-fA-F]{64}$' || die "--ca-cert-hash must be sha256:<64 hex chars>"
 CA_HASH=$(echo "$CA_HASH" | tr 'A-F' 'a-f')
 if [ -z "$NODE_NAME" ]; then
+  # The machine's own HOSTNAME from machine.conf (helmsman-config), if it has one.
+  NODE_NAME=$(sh "${HELMSMAN_CONFIG:-/usr/sbin/helmsman-config}" get HOSTNAME 2>/dev/null || true)
+fi
+if [ -z "$NODE_NAME" ]; then
   # The image is identical on every machine (same hostname, same machine-id), so name the
   # node after its first NIC's MAC address instead.
   for d in /sys/class/net/*; do

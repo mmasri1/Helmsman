@@ -76,6 +76,14 @@ if join 3 --from-env && grep -Eq '^NODE_NAME=helmsman(-[0-9a-f]{6})?$' "$T/root3
 else
   bad "default node name: $(cat "$T/out")"
 fi
+# A HOSTNAME in machine.conf (helmsman-config) names the node when join.env does not.
+sed -i '/^NODE_NAME/d' "$T/root3/var/lib/helmsman/join.env"
+echo HOSTNAME=rack4-node7 > "$T/root3/var/lib/helmsman/machine.conf"
+if HELMSMAN_CONFIG=overlay/usr/sbin/helmsman-config join 3 --from-env && grep -qx NODE_NAME=rack4-node7 "$T/root3/var/lib/helmsman/join.env"; then
+  ok "node named after HOSTNAME from machine.conf"
+else
+  bad "HOSTNAME node name: $(cat "$T/out") $(grep NODE_NAME "$T/root3/var/lib/helmsman/join.env")"
+fi
 expect_fail "--from-env without a file fails clearly" "no .*join.env" 4 --from-env
 
 echo "$pass passed, $failed failed"

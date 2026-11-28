@@ -13,13 +13,22 @@ if [ -f "$ENV" ] && [ ! -f "$BOOTSTRAP" ] && [ ! -f "$KUBECONFIG" ]; then
   HELMSMAN_JOIN_NO_RESTART=1 helmsman-join --from-env || { sleep 10; exit 1; }
 fi
 
+# Node name: NODE_NAME from join.env, else the machine's HOSTNAME (helmsman-config), else helmsman.
+# Labels and taints come from machine.conf; the kubelet only applies them when it registers.
+name=$(sed -n 's/^NODE_NAME=//p' "$ENV" 2>/dev/null | tr -d "\"'\r")
+name=${name:-$(helmsman-config get HOSTNAME)}
+name=${name:-helmsman}
+set -- --hostname-override="$name"
+labels=$(helmsman-config get NODE_LABELS | tr ' ' ',')
+taints=$(helmsman-config get NODE_TAINTS | tr ' ' ',')
+[ -z "$labels" ] || set -- "$@" --node-labels="$labels"
+[ -z "$taints" ] || set -- "$@" --register-with-taints="$taints"
+
 if [ -f "$BOOTSTRAP" ] || [ -f "$KUBECONFIG" ]; then
-  name=$(sed -n 's/^NODE_NAME=//p' "$ENV" 2>/dev/null)
   exec kubelet --config=/etc/kubernetes/kubelet-cluster.yaml \
     --config-dir=/var/lib/helmsman/kubelet.conf.d \
-    --bootstrap-kubeconfig="$BOOTSTRAP" --kubeconfig="$KUBECONFIG" \
-    --hostname-override="${name:-helmsman}"
+    --bootstrap-kubeconfig="$BOOTSTRAP" --kubeconfig="$KUBECONFIG" "$@"
 fi
 
 # Not joined: standalone, static pods only.
-exec kubelet --config=/etc/kubernetes/kubelet.yaml --hostname-override=helmsman
+exec kubelet --config=/etc/kubernetes/kubelet.yaml "$@"
