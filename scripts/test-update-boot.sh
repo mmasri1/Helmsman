@@ -87,7 +87,7 @@ echo 'echo B2WAIT_$(for i in $(seq 200); do helmsman-update status | grep -q DEF
 wait_for 'B2WAIT_kept' "helmsman-health marked slot B good"
 probe P2
 wait_for "P2_BOOTED=b_DEFAULT=b_TRIAL=no_NEXT=b_SLOT_A=$V1 /dev/vda2_SLOT_B=$V2 /dev/vda3_VER=${V2}_ROOT=/dev/vda3_" "slot B runs $V2 and is the default"
-echo 'echo B2STATE_$(cat /var/lib/update-test-token)_$(touch /etc/.probe 2>/dev/null && echo rw || echo ro)_$(grep -c "marked good" /var/log/helmsman-update.log)' >&3
+echo 'echo B2STATE_$(cat /var/lib/update-test-token)_$(touch /etc/.probe 2>/dev/null && echo rw || echo ro)_$(grep -c "marked good; it is the default" /var/log/helmsman-update.log)' >&3
 wait_for "B2STATE_keep-$$_ro_1" "/var kept across the update, root read-only, mark-good logged"
 
 # 3. A broken update falls back on its own.
