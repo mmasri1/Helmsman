@@ -1,0 +1,18 @@
+#!/bin/sh
+exec 2>&1
+# Time sync with chrony against the NTP= servers in machine.conf (helmsman-config).
+# None set: idle, so s6 does not rerun this. Certificates (cluster join, kubelet TLS)
+# need a sane clock, so set NTP on machines without a reliable RTC.
+servers=$(helmsman-config get NTP | tr ',' ' ')
+[ -n "$servers" ] || exec sleep infinity
+mkdir -p /run/chrony /var/lib/chrony
+chown _chrony:_chrony /run/chrony /var/lib/chrony
+{
+  for s in $servers; do echo "server $s iburst"; done
+  echo "driftfile /var/lib/chrony/drift"
+  echo "makestep 1.0 -1"     # step on any big offset: a node clock may start years off
+  echo "rtcsync"
+  echo "pidfile /run/chrony/chronyd.pid"
+  echo "bindcmdaddress /run/chrony/chronyd.sock"
+} > /run/helmsman/chrony.conf
+exec chronyd -d -u _chrony -f /run/helmsman/chrony.conf
