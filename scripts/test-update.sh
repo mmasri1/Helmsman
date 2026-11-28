@@ -122,6 +122,8 @@ boot a; rm -f "$T/rebooted"
 HELMSMAN_HEALTH_CHECK=false upd health
 check "health: a normal boot checks nothing and never reboots" '[ ! -e "$T/rebooted" ] && grep -q "nothing to check" "$T/out"'
 upd install "$T/www/v4.ext4" --no-reboot; boot b
+# A real timeout here: with HEALTH_TIMEOUT=1 and whole-second clocks, three tries can run out.
+printf 'HEALTH_TIMEOUT=30\n' > "$T/root/var/lib/helmsman/update.conf"
 printf '#!/bin/sh\nn=$(cat %s/n 2>/dev/null || echo 0); echo $((n+1)) > %s/n; [ $n -ge 2 ]\n' "$T" "$T" > "$T/flaky"
 HELMSMAN_HEALTH_CHECK="sh $T/flaky" HELMSMAN_HEALTH_INTERVAL=0.1 timeout 20 sh "$UPD" health > "$T/out" 2>&1
 check "health: a trial that becomes healthy is marked good" '[ "$(st DEFAULT)$(st TRIAL)" = bno ] && [ ! -e "$T/rebooted" ]'
