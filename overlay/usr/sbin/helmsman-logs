@@ -1,0 +1,111 @@
+#!/bin/sh
+# helmsman-logs: read the logs Helmsman keeps on the data partition.
+#
+#   helmsman-logs                          # every service: size, files, time of the last line
+#   helmsman-logs NAME [-n N | --all] [--since TIME | --boot] [-f]
+#                                          # one service's log, oldest first (default: last 100 lines)
+#   helmsman-logs kernel [-n N | --all]    # the kernel ring buffer (dmesg)
+#   helmsman-logs update [-n N | --all]    # helmsman-update's log
+#
+# TIME is "YYYY-MM-DD[ HH[:MM[:SS]]]" in the node's clock; --boot means since this boot.
+# -f keeps following the service's log. Services log through s6-log into
+# /var/log/helmsman/NAME (current, plus rotated @<tai64n>.s files); LOG_MAX_MB in
+# machine.conf caps each one (helmsman-config).
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# HELMSMAN_ROOT prefixes every path (tests run this on the build host).
+R=${HELMSMAN_ROOT-}
+LOGDIR=$R/var/log/helmsman
+UPDATE_LOG=$R/var/log/helmsman-update.log
+
+die() { echo "helmsman-logs: $*" >&2; exit 1; }
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+# The service's files, oldest first: rotated files sort by their TAI64N names.
+files() {
+  for f in "$1"/@*.s; do [ -f "$f" ] && echo "$f"; done
+  [ -f "$1/current" ] && echo "$1/current"
+  return 0
+}
+# Boot time in the format of s6-log's timestamps (HELMSMAN_BTIME: seconds since the epoch, for tests).
+boot_time() {
+  bt=${HELMSMAN_BTIME:-$(awk '/^btime /{print $2}' /proc/stat)}
+  [ -n "$bt" ] || die "cannot read the boot time from /proc/stat"
+  date -d "@$bt" '+%Y-%m-%d %H:%M:%S'
+}
+human() { # bytes -> 12K / 3.4M
+  awk -v b="$1" 'BEGIN { if (b < 1024) printf "%dB", b; else if (b < 1048576) printf "%dK", b/1024; else printf "%.1fM", b/1048576 }'
+}
+
+list() {
+  [ -d "$LOGDIR" ] || { echo "helmsman-logs: no logs yet ($LOGDIR)" >&2; return 0; }
+  printf '%-18s %7s %5s  %s\n' SERVICE SIZE FILES LAST
+  for d in "$LOGDIR"/*/; do
+    [ -d "$d" ] || continue
+    d=${d%/}; n=0; bytes=0
+    for f in $(files "$d"); do n=$((n+1)); bytes=$((bytes + $(wc -c < "$f"))); done
+    last=$(tail -n 1 "$d/current" 2>/dev/null | cut -c1-19)
+    printf '%-18s %7s %5s  %s\n' "${d##*/}" "$(human $bytes)" "$n" "${last:--}"
+  done
+  printf '%-18s %7s %5s  %s\n' "(kernel)" "" "" "helmsman-logs kernel"
+  [ ! -f "$UPDATE_LOG" ] || printf '%-18s %7s %5s  %s\n' "(update)" "$(human "$(wc -c < "$UPDATE_LOG")")" 1 "helmsman-logs update"
+}
+
+[ $# -gt 0 ] || { list; exit 0; }
+case $1 in -h|--help) usage ;; -*) die "expected a service name first, got $1" ;; esac
+name=$1; shift
+
+lines=; since=; follow=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -n) [ $# -ge 2 ] || usage; lines=$2; shift ;;
+    -n*) lines=${1#-n} ;;
+    --all) lines=all ;;
+    --since) [ $# -ge 2 ] || usage; since=$2; shift ;;
+    --since=*) since=${1#--since=} ;;
+    --boot) since=$(boot_time) ;;
+    -f|--follow) follow=1 ;;
+    -h|--help) usage ;;
+    *) die "unknown option $1" ;;
+  esac
+  shift
+done
+case $lines in
+  ''|all) ;;
+  *) echo "$lines" | grep -Eq '^[0-9]+$' || die "-n needs a number of lines, got '$lines'" ;;
+esac
+if [ -n "$since" ]; then
+  since=$(echo "$since" | tr T ' ')
+  echo "$since" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}( [0-9]{2}(:[0-9]{2}(:[0-9]{2})?)?)?$' \
+    || die "--since needs YYYY-MM-DD[ HH[:MM[:SS]]], got '$since'"
+fi
+# --since alone shows everything after it; otherwise the last 100 lines.
+[ -n "$lines" ] || { [ -n "$since" ] && lines=all || lines=100; }
+limit() { if [ "$lines" = all ]; then cat; else tail -n "$lines"; fi; }
+
+case $name in
+  kernel)
+    [ -z "$since$follow" ] || die "kernel takes only -n or --all"
+    dmesg | limit; exit 0 ;;
+  update)
+    [ -z "$since$follow" ] || die "update takes only -n or --all"
+    [ -f "$UPDATE_LOG" ] || die "no update log yet ($UPDATE_LOG)"
+    limit < "$UPDATE_LOG"; exit 0 ;;
+esac
+
+echo "$name" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]*$' || die "not a service name: $name"
+dir=$LOGDIR/$name
+if [ ! -d "$dir" ]; then
+  known=$(ls "$LOGDIR" 2>/dev/null | tr '\n' ' ')
+  die "no logs for $name (known: ${known}kernel update)"
+fi
+
+# Lines start with s6-log's "YYYY-MM-DD HH:MM:SS.nnnnnnnnn" timestamp, so a string
+# comparison against a (possibly shorter) TIME selects the lines at or after it.
+files "$dir" | while read -r f; do cat "$f"; done \
+  | awk -v s="$since" 's == "" || $0 >= s' | limit
+if [ -n "$follow" ]; then
+  [ -f "$dir/current" ] || die "$dir/current does not exist"
+  exec tail -n 0 -F "$dir/current"
+fi
