@@ -25,6 +25,9 @@ JOIN_ENV=${JOIN_ENV:-}
 # Optional: a machine.conf (HOSTNAME, ADDRESS, NTP, NODE_LABELS, ...; see helmsman-config)
 # seeded onto the data partition. Checked here so a typo fails the build, not the boot.
 MACHINE_CONF=${MACHINE_CONF:-}
+# Optional: an authorized_keys file (public keys only; see helmsman-config ssh-key) seeded onto
+# the data partition, so SSH key logins work from the first boot.
+AUTHORIZED_KEYS=${AUTHORIZED_KEYS:-}
 
 [ -d "$ROOTFS" ] || { echo "run scripts/build-rootfs.sh first" >&2; exit 1; }
 if [ -n "$JOIN_ENV" ]; then
@@ -37,6 +40,9 @@ if [ -n "$MACHINE_CONF" ]; then
   sh overlay/usr/sbin/helmsman-config check "$MACHINE_CONF" || exit 1
   grep -q '^[[:space:]]*\(HOSTNAME\|ADDRESS\)=' "$MACHINE_CONF" \
     && echo "note: HOSTNAME/ADDRESS in $MACHINE_CONF are the same on every machine from this image" >&2
+fi
+if [ -n "$AUTHORIZED_KEYS" ]; then
+  sh overlay/usr/sbin/helmsman-config ssh-key check "$AUTHORIZED_KEYS" || exit 1
 fi
 LOOP=
 cleanup() {
@@ -86,6 +92,12 @@ if [ -n "$MACHINE_CONF" ]; then
   sudo install -d -m 0755 "$MNT/var/lib/helmsman"
   sudo install -m 0644 -o 0 -g 0 "$MACHINE_CONF" "$MNT/var/lib/helmsman/machine.conf"
   echo "seeded machine.conf: $(grep -cE '^[A-Z_]+=' "$MACHINE_CONF") setting(s)"
+fi
+if [ -n "$AUTHORIZED_KEYS" ]; then
+  sudo install -d -m 0700 -o 0 -g 0 "$MNT/var/lib/helmsman/ssh"
+  tr -d '\r' < "$AUTHORIZED_KEYS" | grep -Ev '^[[:space:]]*(#|$)' \
+    | sudo install -m 0600 -o 0 -g 0 /dev/stdin "$MNT/var/lib/helmsman/ssh/authorized_keys"
+  echo "seeded authorized_keys: $(sudo wc -l < "$MNT/var/lib/helmsman/ssh/authorized_keys") key(s) for SSH"
 fi
 
 sudo mount --bind /dev "$MNT/dev"; sudo mount -t devpts devpts "$MNT/dev/pts"
