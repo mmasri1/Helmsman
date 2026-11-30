@@ -1,0 +1,29 @@
+#!/bin/sh
+exec 2>&1
+# SSH with dropbear, key logins only (no passwords, not even root's empty test one).
+# Everything it needs lives on the data partition, so it survives A/B updates:
+#   /var/lib/helmsman/ssh/authorized_keys      who may log in as root (helmsman-config ssh-key)
+#   /var/lib/helmsman/ssh/dropbear_*_host_key  made on the first boot that needs them
+# No authorized keys: idle, nothing listens. Adding a key restarts this service.
+dir=/var/lib/helmsman/ssh
+if [ ! -s "$dir/authorized_keys" ]; then
+  echo "ssh: no authorized keys, not listening (helmsman-config ssh-key add)"
+  exec sleep infinity
+fi
+mkdir -p "$dir"
+chown root:root "$dir" "$dir/authorized_keys"
+chmod 0700 "$dir"; chmod 0600 "$dir/authorized_keys"   # dropbear refuses group/world access
+set --
+for t in ed25519 ecdsa; do
+  k=$dir/dropbear_${t}_host_key
+  if [ ! -s "$k" ]; then
+    rm -f "$k"
+    dropbearkey -t "$t" -f "$k" >/dev/null || { echo "ssh: cannot make the $t host key"; sleep 5; exit 1; }
+    echo "ssh: new $t host key: $(dropbearkey -y -f "$k" | sed -n 's/^Fingerprint: //p')"
+  fi
+  set -- "$@" -r "$k"
+done
+port=22
+echo "ssh: listening on port $port, key logins only"
+# -F foreground, -E log to stderr (the logger), -s no password logins, -m no motd.
+exec dropbear -F -E -s -m -P /run/dropbear.pid -D "$dir" -p "$port" "$@"
