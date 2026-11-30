@@ -97,7 +97,7 @@ if [ -n "$AUTHORIZED_KEYS" ]; then
   sudo install -d -m 0700 -o 0 -g 0 "$MNT/var/lib/helmsman/ssh"
   tr -d '\r' < "$AUTHORIZED_KEYS" | grep -Ev '^[[:space:]]*(#|$)' \
     | sudo install -m 0600 -o 0 -g 0 /dev/stdin "$MNT/var/lib/helmsman/ssh/authorized_keys"
-  echo "seeded authorized_keys: $(sudo wc -l < "$MNT/var/lib/helmsman/ssh/authorized_keys") key(s) for SSH"
+  echo "seeded authorized_keys: $(sudo cat "$MNT/var/lib/helmsman/ssh/authorized_keys" | wc -l) key(s) for SSH"
 fi
 
 sudo mount --bind /dev "$MNT/dev"; sudo mount -t devpts devpts "$MNT/dev/pts"
