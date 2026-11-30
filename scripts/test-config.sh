@@ -41,9 +41,12 @@ expect_fail "prefix over 32 refused" "IPv4/prefix" set ADDRESS=10.0.2.1/33
 expect_fail "DNS host name refused (addresses only)" "not an IPv4" set DNS=dns.example
 expect_fail "bad taint effect refused" "NoSchedule|PreferNoSchedule|NoExecute" set NODE_TAINTS=a=b:Never
 expect_fail "label without = refused" "not a key=value label" set NODE_LABELS=zone
+expect_fail "LOG_MAX_MB of 0 refused" "from 1 to 1024" set LOG_MAX_MB=0
+expect_fail "LOG_MAX_MB over 1024 refused" "from 1 to 1024" set LOG_MAX_MB=2048
 expect_fail "unknown key refused" "unknown setting FOO" set FOO=1
 expect_fail "set without = refused" "expected KEY=VALUE" set HOSTNAME
 expect_fail "unsetting ADDRESS while GATEWAY is set refused" "GATEWAY: needs ADDRESS" unset ADDRESS
+check "LOG_MAX_MB is saved" 'cfg set LOG_MAX_MB=64 && [ "$(get LOG_MAX_MB)" = 64 ] && cfg unset LOG_MAX_MB && [ -z "$(get LOG_MAX_MB)" ]'
 check "machine.conf untouched by refused changes" 'cmp -s "$CONF" "$T/before"'
 check "unset removes keys" 'cfg unset ADDRESS GATEWAY DNS && [ -z "$(get ADDRESS)$(get DNS)" ] && [ "$(get HOSTNAME)" = node-8 ]'
 
