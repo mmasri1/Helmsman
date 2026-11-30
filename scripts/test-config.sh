@@ -62,5 +62,30 @@ check "no command substitution from machine.conf" 'cfg apply; [ ! -e "$T/pwned" 
 check "apply still uses the valid HOSTNAME" 'grep -qP "\tsecond$" "$T/root/run/hosts"'
 check "check of another file" 'printf "HOSTNAME=a\nADDRESS=192.168.1.9/24\nGATEWAY=192.168.1.1\n" > "$T/seed" && cfg check "$T/seed"'
 
+# SSH keys: plain public keys only, checked against their own type, deduplicated, 0600.
+KEYS=$T/root/var/lib/helmsman/ssh/authorized_keys
+ssh-keygen -q -t ed25519 -N "" -C me@laptop -f "$T/k1" && ssh-keygen -q -t ecdsa -N "" -C ops -f "$T/k2"
+fp() { ssh-keygen -lf "$1" | cut -d" " -f2; }
+check "no keys: list is empty" '[ -z "$(sh "$CFG" ssh-key list)" ]'
+check "add a key line" 'cfg ssh-key add "$(cat "$T/k1.pub")" && grep -q "added ssh-ed25519 $(fp "$T/k1.pub")" "$T/out"'
+check "add from a file and from stdin, duplicates skipped" 'cat "$T/k1.pub" | cfg ssh-key add "$T/k2.pub" - && grep -q "already there" "$T/out" && [ "$(wc -l < "$KEYS")" = 2 ]'
+check "list shows type, ssh-keygen fingerprint and comment" '[ "$(sh "$CFG" ssh-key list | sed -n 2p)" = "2  ecdsa-sha2-nistp256  $(fp "$T/k2.pub")  ops" ]'
+check "keys file and its directory are private" '[ "$(stat -c %a "$KEYS")" = 600 ] && [ "$(stat -c %a "${KEYS%/*}")" = 700 ]'
+cp "$KEYS" "$T/keys.before"
+expect_fail "key with options refused" "neither a public key" ssh-key add "command=\"x\" $(cat "$T/k1.pub")"
+expect_fail "blob of another type refused" "not a ssh-ed25519 key" ssh-key add "ssh-ed25519 $(cut -d" " -f2 "$T/k2.pub")"
+expect_fail "truncated key refused" "truncated or mangled" ssh-key add "$(cut -c1-40 "$T/k1.pub")"
+expect_fail "not base64 refused" "not base64" ssh-key add "ssh-ed25519 AAAA\$(id)"
+expect_fail "unknown key type refused" "not a key type" ssh-key add "ssh-dss AAAAB3NzaC1kc3M="
+expect_fail "removing a missing key refused" "no key 9" ssh-key remove 9
+check "keys untouched by refused changes" 'cmp -s "$KEYS" "$T/keys.before"'
+check "remove by fingerprint" 'cfg ssh-key remove "$(fp "$T/k1.pub")" && [ "$(sh "$CFG" ssh-key list | cut -d" " -f3)" = ecdsa-sha2-nistp256 ]'
+check "remove by number" 'cfg ssh-key remove 1 && [ -z "$(sh "$CFG" ssh-key list)" ]'
+check "check accepts a good file" 'printf "# keys\r\n%s\r\n\n" "$(cat "$T/k1.pub")" > "$T/seed.keys" && cfg ssh-key check "$T/seed.keys" && grep -q "ok, 1 key" "$T/out"'
+{ cat "$T/k1.pub"; echo "ssh-rsa not-base64!"; } > "$T/bad.keys"
+expect_fail "check names the bad key" "key 2: the key is not base64" ssh-key check "$T/bad.keys"
+expect_fail "SSH_PORT 0 refused" "port from 1 to 65535" set SSH_PORT=0
+check "SSH_PORT saved" ': > "$CONF" && cfg set SSH_PORT=2222 && [ "$(get SSH_PORT)" = 2222 ]'
+
 echo "$pass passed, $failed failed"
 [ $failed -eq 0 ] && echo PASS

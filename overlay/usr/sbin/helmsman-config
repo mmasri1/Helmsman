@@ -7,6 +7,10 @@
 #   helmsman-config set KEY=VALUE...     # validate and save; takes effect on the next boot
 #   helmsman-config unset KEY...         # remove settings; takes effect on the next boot
 #   helmsman-config apply                # run at boot: hostname and /run/hosts
+#   helmsman-config ssh-key list         # who may log in over SSH: number, type, fingerprint, comment
+#   helmsman-config ssh-key add KEY|FILE|-   # add public keys (a key line, a file of them, or stdin)
+#   helmsman-config ssh-key remove N|SHA256:...  # remove a key by number or fingerprint
+#   helmsman-config ssh-key check FILE   # validate an authorized_keys file
 #
 # The file is /var/lib/helmsman/machine.conf, KEY=VALUE lines, read as data and never sourced:
 #   HOSTNAME=node-1                       host name, and the node name unless join.env sets NODE_NAME
@@ -14,20 +18,24 @@
 #   ADDRESS=192.168.1.20/24               static IPv4 address; without it the NIC uses DHCP
 #   GATEWAY=192.168.1.1                   default route (static only)
 #   DNS=192.168.1.1,1.1.1.1               name servers (static only; DHCP brings its own)
-#   NTP=pool.ntp.org,time.example         time servers (busybox ntpd); none by default
+#   NTP=pool.ntp.org,time.example         time servers (chrony); none by default
 #   NODE_LABELS=zone=a,disk=ssd           kubelet --node-labels
 #   NODE_TAINTS=dedicated=db:NoSchedule   kubelet --register-with-taints
 #   LOG_MAX_MB=10                         size cap of each service's logs in /var/log/helmsman
+#   SSH_PORT=22                           port of the SSH server (it only runs once a key is added)
+#
+# SSH keys are /var/lib/helmsman/ssh/authorized_keys: plain public keys (no options), root logins only.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 # HELMSMAN_ROOT prefixes every path (tests run this on the build host).
 R=${HELMSMAN_ROOT-}
 CONF=${HELMSMAN_MACHINE_CONF:-$R/var/lib/helmsman/machine.conf}
-KEYS="HOSTNAME INTERFACE ADDRESS GATEWAY DNS NTP NODE_LABELS NODE_TAINTS LOG_MAX_MB"
+KEYS="HOSTNAME INTERFACE ADDRESS GATEWAY DNS NTP NODE_LABELS NODE_TAINTS LOG_MAX_MB SSH_PORT"
+SSH_KEYS=${HELMSMAN_SSH_KEYS:-$R/var/lib/helmsman/ssh/authorized_keys}
 
 die() { echo "helmsman-config: $*" >&2; exit 1; }
-usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 is_ipv4() {
   echo "$1" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || return 1
@@ -74,6 +82,8 @@ valid() {
       done ;;
     LOG_MAX_MB)
       { echo "$v" | grep -Eq '^[1-9][0-9]{0,3}$' && [ "$v" -le 1024 ]; } || { echo "must be a number of MiB from 1 to 1024"; return 1; } ;;
+    SSH_PORT)
+      { echo "$v" | grep -Eq '^[1-9][0-9]{0,4}$' && [ "$v" -le 65535 ]; } || { echo "must be a port from 1 to 65535"; return 1; } ;;
     *) echo "unknown setting"; return 1 ;;
   esac
 }
@@ -104,6 +114,113 @@ EOF
 }
 show() {
   for k in $KEYS; do eval "v=\$C_$k"; [ -z "$v" ] || echo "$k=$v"; done
+}
+
+# SSH public keys, one "TYPE BASE64 [comment]" per line.
+KEY_TYPES="ssh-ed25519 ecdsa-sha2-nistp256 ecdsa-sha2-nistp384 ecdsa-sha2-nistp521 ssh-rsa sk-ssh-ed25519@openssh.com sk-ecdsa-sha2-nistp256@openssh.com"
+# valid_key LINE: prints nothing and succeeds, or prints why not and fails.
+valid_key() {
+  printf '%s\n' "$1" | { read -r t b c || true
+    [ -n "$b" ] || { echo "expected 'TYPE BASE64 [comment]'"; exit 1; }
+    case " $KEY_TYPES " in
+      *" $t "*) ;;
+      *) echo "'$t' is not a key type (options before the key are not supported)"; exit 1 ;;
+    esac
+    echo "$b" | grep -Eq '^[A-Za-z0-9+/]+={0,2}$' || { echo "the key is not base64"; exit 1; }
+    # The blob starts with its own type, length-prefixed: a mismatched paste shows here.
+    d=$(printf '%s' "$b" | base64 -d 2>/dev/null | head -c $((4 + ${#t})) | tail -c ${#t}) || true
+    [ "$d" = "$t" ] || { echo "the key data is not a $t key"; exit 1; }
+    # And it is nothing but length-prefixed fields (type, then key material) that end
+    # exactly at its end: a truncated paste does not.
+    printf '%s' "$b" | base64 -d 2>/dev/null | od -An -tu1 -v | awk '
+      { for (i = 1; i <= NF; i++) x[n++] = $i }
+      END { p = 0; f = 0
+            while (p + 4 <= n) { l = ((x[p]*256 + x[p+1])*256 + x[p+2])*256 + x[p+3]; p += 4 + l; f++ }
+            exit !(p == n && f >= 2) }' || { echo "the key data is truncated or mangled"; exit 1; }
+  }
+}
+fingerprint() { # BASE64 -> SHA256:..., as ssh-keygen -l prints it
+  printf 'SHA256:%s' "$(printf '%s' "$1" | base64 -d | openssl dgst -sha256 -binary | base64 | tr -d '=')"
+}
+# A file's key lines: comments, blank lines and CRs dropped, runs of blanks squeezed.
+key_lines() { [ -r "$1" ] || return 0; tr -d '\r' < "$1" | grep -Ev '^[[:space:]]*(#|$)' | sed 's/^[[:space:]]*//; s/[[:space:]][[:space:]]*/ /g' || true; }
+save_keys() { # $SSH_KEYS.new -> $SSH_KEYS, then restart the SSH service if it runs here
+  chmod 0600 "$SSH_KEYS.new"; sync "$SSH_KEYS.new" 2>/dev/null || true
+  mv "$SSH_KEYS.new" "$SSH_KEYS"
+  if [ -z "${HELMSMAN_ROOT-}" ] && [ -d /run/service/ssh ]; then
+    s6-svc -r /run/service/ssh && echo "helmsman-config: ssh restarted"
+  fi
+  return 0
+}
+ssh_key() {
+  sub=${1-}; [ $# -gt 0 ] && shift
+  case $sub in
+    list)
+      [ $# -eq 0 ] || usage
+      n=0
+      key_lines "$SSH_KEYS" | while read -r t b c; do
+        n=$((n+1)); printf '%d  %s  %s  %s\n' "$n" "$t" "$(fingerprint "$b")" "${c:--}"
+      done ;;
+    check)
+      [ $# -eq 1 ] || usage
+      [ -r "$1" ] || die "cannot read $1"
+      [ -n "$(key_lines "$1")" ] || die "$1: no keys"
+      n=0; bad=
+      while IFS= read -r l; do
+        n=$((n+1)); why=$(valid_key "$l") || { echo "$1: key $n: $why" >&2; bad=1; }
+      done <<EOF
+$(key_lines "$1")
+EOF
+      [ -z "$bad" ] || exit 1
+      echo "$1: ok, $n key(s)" ;;
+    add)
+      [ $# -gt 0 ] || usage
+      new=$(for a in "$@"; do
+        case $a in
+          -) key_lines /dev/stdin ;;
+          ssh-*|ecdsa-*|sk-*) printf '%s\n' "$a" | key_lines /dev/stdin ;;
+          *) [ -r "$a" ] || { echo "helmsman-config: '$a' is neither a public key nor a readable file" >&2; exit 1; }
+             key_lines "$a" ;;
+        esac
+      done) || exit 1
+      [ -n "$new" ] || die "no keys given"
+      while IFS= read -r l; do
+        why=$(valid_key "$l") || die "refused '$(printf '%s' "$l" | cut -c1-40)...': $why"
+      done <<EOF
+$new
+EOF
+      mkdir -p "${SSH_KEYS%/*}"; chmod 0700 "${SSH_KEYS%/*}"
+      key_lines "$SSH_KEYS" > "$SSH_KEYS.new"
+      while read -r t b c; do
+        if awk -v b="$b" '$2 == b { f=1 } END { exit !f }' "$SSH_KEYS.new"; then
+          echo "helmsman-config: already there: $t $(fingerprint "$b")"
+        else
+          echo "$t $b${c:+ $c}" >> "$SSH_KEYS.new"
+          echo "helmsman-config: added $t $(fingerprint "$b")"
+        fi
+      done <<EOF
+$new
+EOF
+      save_keys ;;
+    remove)
+      [ $# -eq 1 ] || usage
+      [ -n "$(key_lines "$SSH_KEYS")" ] || die "no SSH keys to remove"
+      : > "$SSH_KEYS.new"; n=0; gone=
+      while read -r t b c; do
+        [ -n "$b" ] || continue
+        n=$((n+1))
+        if [ "$1" = "$n" ] || [ "$1" = "$(fingerprint "$b")" ]; then gone="$t $(fingerprint "$b")"; continue; fi
+        echo "$t $b${c:+ $c}" >> "$SSH_KEYS.new"
+      done <<EOF
+$(key_lines "$SSH_KEYS")
+EOF
+      if [ -z "$gone" ]; then
+        rm -f "$SSH_KEYS.new"; die "no key $1 (see helmsman-config ssh-key list)"
+      fi
+      echo "helmsman-config: removed $gone"
+      save_keys ;;
+    *) usage ;;
+  esac
 }
 
 cmd=${1-}; [ $# -gt 0 ] && shift
@@ -154,6 +271,7 @@ case $cmd in
     mkdir -p "$R/run/helmsman"
     printf '127.0.0.1\tlocalhost\n127.0.1.1\t%s\n::1\tlocalhost ip6-localhost ip6-loopback\n' "$h" > "$R/run/hosts"
     echo "$h" > "$R/run/helmsman/hostname" ;;
+  ssh-key) ssh_key "$@" ;;
   -h|--help|'') usage ;;
   *) die "unknown command: $cmd" ;;
 esac

@@ -23,7 +23,8 @@ for t in ed25519 ecdsa; do
   fi
   set -- "$@" -r "$k"
 done
-port=22
+port=$(helmsman-config get SSH_PORT)
+port=${port:-22}
 echo "ssh: listening on port $port, key logins only"
 # -F foreground, -E log to stderr (the logger), -s no password logins, -m no motd.
 exec dropbear -F -E -s -m -P /run/dropbear.pid -D "$dir" -p "$port" "$@"
