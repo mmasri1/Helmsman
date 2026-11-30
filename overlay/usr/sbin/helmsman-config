@@ -17,13 +17,14 @@
 #   NTP=pool.ntp.org,time.example         time servers (busybox ntpd); none by default
 #   NODE_LABELS=zone=a,disk=ssd           kubelet --node-labels
 #   NODE_TAINTS=dedicated=db:NoSchedule   kubelet --register-with-taints
+#   LOG_MAX_MB=10                         size cap of each service's logs in /var/log/helmsman
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 # HELMSMAN_ROOT prefixes every path (tests run this on the build host).
 R=${HELMSMAN_ROOT-}
 CONF=${HELMSMAN_MACHINE_CONF:-$R/var/lib/helmsman/machine.conf}
-KEYS="HOSTNAME INTERFACE ADDRESS GATEWAY DNS NTP NODE_LABELS NODE_TAINTS"
+KEYS="HOSTNAME INTERFACE ADDRESS GATEWAY DNS NTP NODE_LABELS NODE_TAINTS LOG_MAX_MB"
 
 die() { echo "helmsman-config: $*" >&2; exit 1; }
 usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
@@ -71,6 +72,8 @@ valid() {
         echo "$t" | grep -Eq "^$K8S_KEY(=($K8S_NAME)?)?:(NoSchedule|PreferNoSchedule|NoExecute)\$" \
           || { echo "'$t' is not key[=value]:NoSchedule|PreferNoSchedule|NoExecute"; return 1; }
       done ;;
+    LOG_MAX_MB)
+      { echo "$v" | grep -Eq '^[1-9][0-9]{0,3}$' && [ "$v" -le 1024 ]; } || { echo "must be a number of MiB from 1 to 1024"; return 1; } ;;
     *) echo "unknown setting"; return 1 ;;
   esac
 }

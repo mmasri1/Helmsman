@@ -1,0 +1,16 @@
+#!/bin/sh
+# s6 logger for one service: `logger NAME` runs as NAME/log/run and keeps that service's
+# output in /var/log/helmsman/NAME, timestamped (ISO 8601) and rotated by s6-log:
+#   current            the file being written
+#   @<tai64n>.s        finished files, oldest first by name
+# LOG_MAX_MB in machine.conf (helmsman-config) caps each service's logs, default 10 MiB:
+# up to 8 rotated files of LOG_MAX_MB/8 plus current. Read them with helmsman-logs.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+name=${1:?usage: logger NAME}
+dir=/var/log/helmsman/$name
+mb=$(helmsman-config get LOG_MAX_MB 2>/dev/null)
+mb=${mb:-10}
+size=$((mb * 1048576 / 8))
+mkdir -p "$dir" || { echo "logger: cannot create $dir" >&2; sleep 5; exit 1; }
+# -b: block the service rather than drop lines when the disk is slow.
+exec s6-log -b -- n8 "s$size" T "$dir"
