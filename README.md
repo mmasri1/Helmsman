@@ -16,6 +16,7 @@ Steering Debian toward Kubernetes. A tiny, read-only OS whose only job is to run
 ✅ Milestone 5: joining a cluster. `helmsman-join` takes a kubeadm bootstrap token and CA pin, and the kubelet switches to cluster mode (TLS bootstrap, webhook authn/authz). An image can carry the join settings so every machine joins on first boot.
 ✅ Milestone 6: A/B updates. Two root slots; `helmsman-update` writes a new OS into the slot that is not running and boots it once. The update is kept only if containerd and the kubelet come up healthy; otherwise the node reboots into the previous slot by itself.
 ✅ Milestone 7: machine config. One image fits every machine: `helmsman-config` keeps each machine's host name, static or DHCP network, DNS, NTP servers and Kubernetes node labels and taints on the data partition, so they survive A/B updates.
+✅ Milestone 8: logs and remote access. Every service keeps timestamped, rotated logs on the data partition, read with `helmsman-logs`, and an SSH server (dropbear) takes key logins only, with its host keys and authorized keys on `/var` so a node keeps both across updates.
 
 ## Joining a cluster
 On a kubeadm control plane, `kubeadm token create --print-join-command` prints a token and a CA pin. On the node:
@@ -88,11 +89,42 @@ reboot                    # settings apply at boot
 | `NTP` | time servers for chrony (comma-separated); TLS needs a sane clock | none (no time sync) |
 | `NODE_LABELS` | kubelet `--node-labels`, `key=value,...` | none |
 | `NODE_TAINTS` | kubelet `--register-with-taints`, `key[=value]:Effect,...` | none |
+| `LOG_MAX_MB` | size cap of each service's logs (see Logs) | 10 |
+| `SSH_PORT` | port of the SSH server (see Remote access) | 22 |
 
 `helmsman-config set` and `unset` refuse invalid values and leave the file as it was; `helmsman-config check FILE` validates a file. A hand-edited file with bad lines still boots: those lines are ignored and `show` says which. Labels and taints are applied when the kubelet registers the node, so for an already registered node change them with `kubectl` too. To seed settings at build time (every machine from that image gets them):
 
 ```sh
 MACHINE_CONF=machine.conf scripts/make-image.sh
+```
+
+## Logs
+Each s6 service has an `s6-log` logger that writes `/var/log/helmsman/<service>/current`, every line prefixed with an ISO 8601 timestamp, and rotates it into `@<tai64n>.s` files. Each service keeps at most `LOG_MAX_MB` (machine.conf, default 10 MiB). Logs live on the data partition, so they survive reboots and A/B updates.
+
+```sh
+helmsman-logs                            # services, log size, files, time of the last line
+helmsman-logs kubelet                    # last 100 lines, oldest first across rotated files
+helmsman-logs kubelet -n 20 -f           # last 20, then follow
+helmsman-logs containerd --boot          # only this boot
+helmsman-logs network --since "2026-11-30 10:00"
+helmsman-logs kernel                     # dmesg
+helmsman-logs update                     # helmsman-update's log
+```
+
+## Remote access
+The serial console logs in as root without a password: that is for tests and labs. For real use there is SSH (dropbear), and it takes keys only. Password logins are refused, including root's empty test password. Nothing listens until a key is added:
+
+```sh
+helmsman-config ssh-key add 'ssh-ed25519 AAAA... me@laptop'   # or a file of keys, or - for stdin
+helmsman-config ssh-key list       # number, type, SHA256 fingerprint (as ssh-keygen -l), comment
+helmsman-config ssh-key remove 1   # or remove SHA256:...
+helmsman-config set SSH_PORT=2200  # optional, applies on the next boot
+```
+
+Adding or removing a key restarts the SSH service at once. Keys must be plain public keys (no `command=` or other options) and are checked down to the key data, so a truncated paste is refused. They are kept in `/var/lib/helmsman/ssh/authorized_keys` (mode 600). The host keys (ed25519 and ECDSA) are made on the first boot that needs them and kept next to it, so clients see the same host key after reboots and updates. To log in from the first boot, seed keys at build time:
+
+```sh
+AUTHORIZED_KEYS=~/.ssh/id_ed25519.pub scripts/make-image.sh
 ```
 
 ## Disk layout
@@ -101,7 +133,7 @@ MACHINE_CONF=machine.conf scripts/make-image.sh
 | p1 | `helmsman-boot` | (only while updating) | rw | GRUB, its config and its environment block (`slot`, `try_slot`) |
 | p2 | `helmsman-root-a` | `/` when slot A runs | ro | the OS: kernel, `/etc` config (containerd, kubelet, s6 services) |
 | p3 | `helmsman-root-b` | `/` when slot B runs | ro | the other copy of the OS; empty until the first update |
-| p4 | `helmsman-data` | `/var` | rw | containerd images and snapshots, kubelet state and certificates, cluster join settings, machine config, update downloads and log, DHCP leases, logs |
+| p4 | `helmsman-data` | `/var` | rw | containerd images and snapshots, kubelet state and certificates, cluster join settings, machine config, SSH keys and host keys, update downloads and log, DHCP leases, service logs |
 
 The kernel finds its root by MBR partition id (`root=PARTUUID=<disk id>-02` or `-03`), so slot labels never decide what boots. `/run`, `/tmp` and `/dev/shm` are tmpfs. `/etc/resolv.conf` is a symlink to `/run/resolv.conf`, written by dhclient (its script follows the symlink) or, for a static address, by the network service. `/etc/hosts` is a symlink to `/run/hosts`, written at boot by `helmsman-config apply`. Init runs `fsck` on the data partition before mounting it, and shutdown unmounts it cleanly. If the data partition is missing, `/var` falls back to a tmpfs and nothing persists. Image size is set with `SIZE` (default 4G) and each slot with `SLOT_MIB` (default 1280); the data partition gets the rest.
 
@@ -116,7 +148,9 @@ scripts/test-update.sh    # helmsman-update on the host with file-backed slots (
 scripts/test-update-boot.sh   # update over HTTP, health-gated trial, broken update rolled back (several minutes)
 scripts/test-config.sh    # helmsman-config on the host (seconds)
 scripts/test-config-boot.sh   # host name, static network, NTP, node labels/taints, back to DHCP (several minutes)
-scripts/run-qemu.sh       # boot interactively on the serial console
+scripts/test-logs.sh      # helmsman-logs on the host (seconds)
+scripts/test-access-boot.sh   # service logs, SSH key login, password refused, logs and host key across a reboot (several minutes)
+scripts/run-qemu.sh       # boot interactively on the serial console (NETDEV_OPTS=hostfwd=tcp:127.0.0.1:2222-:22 for SSH)
 ```
 
 ## Not affiliated with Debian
