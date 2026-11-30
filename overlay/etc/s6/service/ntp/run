@@ -4,7 +4,7 @@ exec 2>&1
 # None set: idle, so s6 does not rerun this. Certificates (cluster join, kubelet TLS)
 # need a sane clock, so set NTP on machines without a reliable RTC.
 servers=$(helmsman-config get NTP | tr ',' ' ')
-[ -n "$servers" ] || exec sleep infinity
+[ -n "$servers" ] || { echo "ntp: no NTP servers in machine.conf, not syncing (helmsman-config set NTP=...)"; exec sleep infinity; }
 mkdir -p /run/chrony /var/lib/chrony
 chown _chrony:_chrony /run/chrony /var/lib/chrony
 {
