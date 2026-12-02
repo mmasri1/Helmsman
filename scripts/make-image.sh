@@ -61,6 +61,7 @@ sudo parted -s "$IMG" mklabel msdos \
   mkpart primary ext4 "${b}MiB" "${d}MiB" \
   mkpart primary ext4 "${d}MiB" 100%
 LOOP=$(sudo losetup --find --show --partscan "$IMG")
+sudo udevadm settle 2>/dev/null || true   # the partition nodes come from udev: mkfs must not race them
 # GRUB rewrites its environment block in place, which it can do on plain ext2.
 sudo mkfs.ext2 -q -L helmsman-boot "${LOOP}p1"
 sudo mkfs.ext4 -q -L helmsman-root-a "${LOOP}p2"
