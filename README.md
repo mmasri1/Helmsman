@@ -17,6 +17,7 @@ Steering Debian toward Kubernetes. A tiny, read-only OS whose only job is to run
 ✅ Milestone 6: A/B updates. Two root slots; `helmsman-update` writes a new OS into the slot that is not running and boots it once. The update is kept only if containerd and the kubelet come up healthy; otherwise the node reboots into the previous slot by itself.
 ✅ Milestone 7: machine config. One image fits every machine: `helmsman-config` keeps each machine's host name, static or DHCP network, DNS, NTP servers and Kubernetes node labels and taints on the data partition, so they survive A/B updates.
 ✅ Milestone 8: logs and remote access. Every service keeps timestamped, rotated logs on the data partition, read with `helmsman-logs`, and an SSH server (dropbear) takes key logins only, with its host keys and authorized keys on `/var` so a node keeps both across updates.
+✅ Milestone 9: watchdog. A node that hangs without panicking is reset by a watchdog it stops feeding: the board's hardware watchdog when it has one, the kernel's softdog otherwise. A hung trial boot after an update falls back to the previous slot like a panicking one, and each boot says whether the previous one ended cleanly.
 
 ## Joining a cluster
 On a kubeadm control plane, `kubeadm token create --print-join-command` prints a token and a CA pin. On the node:
@@ -68,7 +69,7 @@ helmsman-update status
 | `helmsman-update mark-good` | keep the running slot (what the health gate does) |
 | `helmsman-update rollback [--no-reboot]` | make the other slot the default again |
 
-Each slot carries its version in `/etc/helmsman-release` (`HELMSMAN_VERSION` at build time, else date and git commit). `/var` is shared by both slots, so the node keeps its containers, kubelet state and cluster membership across updates. A hang that never panics is not caught yet: that needs a hardware watchdog.
+Each slot carries its version in `/etc/helmsman-release` (`HELMSMAN_VERSION` at build time, else date and git commit). `/var` is shared by both slots, so the node keeps its containers, kubelet state and cluster membership across updates. A trial boot that hangs without panicking is reset by the watchdog (see Watchdog) and lands back in the previous slot too.
 
 ## Machine config
 Everything that differs between machines lives in `/var/lib/helmsman/machine.conf`, on the data partition, so the OS image stays identical and read-only and the settings survive A/B updates. It is `KEY=VALUE` data, never executed; `helmsman-config` validates every change.
@@ -91,6 +92,7 @@ reboot                    # settings apply at boot
 | `NODE_TAINTS` | kubelet `--register-with-taints`, `key[=value]:Effect,...` | none |
 | `LOG_MAX_MB` | size cap of each service's logs (see Logs) | 10 |
 | `SSH_PORT` | port of the SSH server (see Remote access) | 22 |
+| `WATCHDOG_TIMEOUT` | seconds without a feed before the watchdog resets the node, 10 to 600; `0` turns it off (see Watchdog) | 60 |
 
 `helmsman-config set` and `unset` refuse invalid values and leave the file as it was; `helmsman-config check FILE` validates a file. A hand-edited file with bad lines still boots: those lines are ignored and `show` says which. Labels and taints are applied when the kubelet registers the node, so for an already registered node change them with `kubectl` too. To seed settings at build time (every machine from that image gets them):
 
@@ -127,13 +129,30 @@ Adding or removing a key restarts the SSH service at once. Keys must be plain pu
 AUTHORIZED_KEYS=~/.ssh/id_ed25519.pub scripts/make-image.sh
 ```
 
+## Watchdog
+A kernel panic reboots the node (`panic=10`), but a node can also hang without panicking: a deadlock, a driver stuck with interrupts off, userland starved of memory. The `watchdog` service arms a watchdog timer and feeds it every `WATCHDOG_TIMEOUT`/4 seconds; when the node stops feeding it, the timer resets the machine `WATCHDOG_TIMEOUT` seconds later (machine.conf, default 60).
+
+- **Hardware first.** The service loads any watchdog driver (a module under `drivers/watchdog`) that matches a device on the machine, unless the initramfs already did. A hardware watchdog resets the board even when the kernel itself hangs.
+- **softdog otherwise.** With no hardware watchdog the kernel's softdog is used. It is a kernel timer, so it catches a stuck userland but not a kernel that hangs with interrupts off.
+- **Updates.** GRUB clears `try_slot` before it boots a trial slot, so a trial boot that hangs and is reset boots the previous slot, as a panic or a failed health check does.
+- **How the last boot ended.** The service leaves a marker on `/var` while the node runs and a clean shutdown removes it. If the next boot finds it, the previous boot ended in a watchdog reset, a panic or a power loss. That is logged and shown as `LAST_BOOT`.
+
+```sh
+helmsman-watchdog status
+# STATE=armed  DEVICE=/dev/watchdog0  IDENTITY=i6300ESB timer  KIND=hardware  TIMEOUT=60  LAST_BOOT=clean
+helmsman-config set WATCHDOG_TIMEOUT=30   # applies on the next boot; 0 turns the watchdog off
+helmsman-logs watchdog
+```
+
+`STATE` is `armed`, `off` (`WATCHDOG_TIMEOUT=0`), `none` (no device, not even softdog), `disarmed` (the device stopped) or `starting`. `LAST_BOOT` is `clean`, `unclean`, `watchdog` (the driver reports that it made the reset) or `unknown` (first boot). A clean shutdown disarms the watchdog. The watchdog guards the machine. Whether containerd and the kubelet are healthy is the update health gate's job.
+
 ## Disk layout
 | Partition | Label | Mounted at | Mode | Holds |
 |---|---|---|---|---|
 | p1 | `helmsman-boot` | (only while updating) | rw | GRUB, its config and its environment block (`slot`, `try_slot`) |
 | p2 | `helmsman-root-a` | `/` when slot A runs | ro | the OS: kernel, `/etc` config (containerd, kubelet, s6 services) |
 | p3 | `helmsman-root-b` | `/` when slot B runs | ro | the other copy of the OS; empty until the first update |
-| p4 | `helmsman-data` | `/var` | rw | containerd images and snapshots, kubelet state and certificates, cluster join settings, machine config, SSH keys and host keys, update downloads and log, DHCP leases, service logs |
+| p4 | `helmsman-data` | `/var` | rw | containerd images and snapshots, kubelet state and certificates, cluster join settings, machine config, SSH keys and host keys, the watchdog's boot marker, update downloads and log, DHCP leases, service logs |
 
 The kernel finds its root by MBR partition id (`root=PARTUUID=<disk id>-02` or `-03`), so slot labels never decide what boots. `/run`, `/tmp` and `/dev/shm` are tmpfs. `/etc/resolv.conf` is a symlink to `/run/resolv.conf`, written by dhclient (its script follows the symlink) or, for a static address, by the network service. `/etc/hosts` is a symlink to `/run/hosts`, written at boot by `helmsman-config apply`. Init runs `fsck` on the data partition before mounting it, and shutdown unmounts it cleanly. If the data partition is missing, `/var` falls back to a tmpfs and nothing persists. Image size is set with `SIZE` (default 4G) and each slot with `SLOT_MIB` (default 1280); the data partition gets the rest.
 
@@ -150,7 +169,8 @@ scripts/test-config.sh    # helmsman-config on the host (seconds)
 scripts/test-config-boot.sh   # host name, static network, NTP, node labels/taints, back to DHCP (several minutes)
 scripts/test-logs.sh      # helmsman-logs on the host (seconds)
 scripts/test-access-boot.sh   # service logs, SSH key login, password refused, logs and host key across a reboot (several minutes)
-scripts/run-qemu.sh       # boot interactively on the serial console (NETDEV_OPTS=hostfwd=tcp:127.0.0.1:2222-:22 for SSH)
+scripts/test-watchdog-boot.sh # i6300esb armed, a frozen feeder resets the node and the next boot knows, off disarms, softdog without hardware (several minutes)
+scripts/run-qemu.sh       # boot interactively on the serial console (NETDEV_OPTS=hostfwd=tcp:127.0.0.1:2222-:22 for SSH; WATCHDOG_DEVICE= for no i6300esb)
 ```
 
 ## Not affiliated with Debian
