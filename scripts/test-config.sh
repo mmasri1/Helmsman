@@ -86,6 +86,12 @@ check "check accepts a good file" 'printf "# keys\r\n%s\r\n\n" "$(cat "$T/k1.pub
 expect_fail "check names the bad key" "key 2: the key is not base64" ssh-key check "$T/bad.keys"
 expect_fail "SSH_PORT 0 refused" "port from 1 to 65535" set SSH_PORT=0
 check "SSH_PORT saved" ': > "$CONF" && cfg set SSH_PORT=2222 && [ "$(get SSH_PORT)" = 2222 ]'
+expect_fail "WATCHDOG_TIMEOUT under 10 refused" "0 (off) or a number of seconds from 10 to 600" set WATCHDOG_TIMEOUT=5
+expect_fail "WATCHDOG_TIMEOUT over 600 refused" "from 10 to 600" set WATCHDOG_TIMEOUT=601
+expect_fail "WATCHDOG_TIMEOUT not a number refused" "from 10 to 600" set WATCHDOG_TIMEOUT=1m
+expect_fail "WATCHDOG_TIMEOUT with a leading zero refused" "from 10 to 600" set WATCHDOG_TIMEOUT=030
+check "WATCHDOG_TIMEOUT saved" 'cfg set WATCHDOG_TIMEOUT=30 && [ "$(get WATCHDOG_TIMEOUT)" = 30 ]'
+check "WATCHDOG_TIMEOUT=0 (off) saved" 'cfg set WATCHDOG_TIMEOUT=0 && [ "$(get WATCHDOG_TIMEOUT)" = 0 ] && cfg check'
 
 echo "$pass passed, $failed failed"
 [ $failed -eq 0 ] && echo PASS

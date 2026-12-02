@@ -23,6 +23,7 @@
 #   NODE_TAINTS=dedicated=db:NoSchedule   kubelet --register-with-taints
 #   LOG_MAX_MB=10                         size cap of each service's logs in /var/log/helmsman
 #   SSH_PORT=22                           port of the SSH server (it only runs once a key is added)
+#   WATCHDOG_TIMEOUT=60                   seconds a hung node waits before the watchdog resets it; 0 = off
 #
 # SSH keys are /var/lib/helmsman/ssh/authorized_keys: plain public keys (no options), root logins only.
 set -eu
@@ -31,7 +32,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # HELMSMAN_ROOT prefixes every path (tests run this on the build host).
 R=${HELMSMAN_ROOT-}
 CONF=${HELMSMAN_MACHINE_CONF:-$R/var/lib/helmsman/machine.conf}
-KEYS="HOSTNAME INTERFACE ADDRESS GATEWAY DNS NTP NODE_LABELS NODE_TAINTS LOG_MAX_MB SSH_PORT"
+KEYS="HOSTNAME INTERFACE ADDRESS GATEWAY DNS NTP NODE_LABELS NODE_TAINTS LOG_MAX_MB SSH_PORT WATCHDOG_TIMEOUT"
 SSH_KEYS=${HELMSMAN_SSH_KEYS:-$R/var/lib/helmsman/ssh/authorized_keys}
 
 die() { echo "helmsman-config: $*" >&2; exit 1; }
@@ -84,6 +85,9 @@ valid() {
       { echo "$v" | grep -Eq '^[1-9][0-9]{0,3}$' && [ "$v" -le 1024 ]; } || { echo "must be a number of MiB from 1 to 1024"; return 1; } ;;
     SSH_PORT)
       { echo "$v" | grep -Eq '^[1-9][0-9]{0,4}$' && [ "$v" -le 65535 ]; } || { echo "must be a port from 1 to 65535"; return 1; } ;;
+    WATCHDOG_TIMEOUT)
+      { [ "$v" = 0 ] || { echo "$v" | grep -Eq '^[1-9][0-9]{1,2}$' && [ "$v" -le 600 ]; }; } \
+        || { echo "must be 0 (off) or a number of seconds from 10 to 600"; return 1; } ;;
     *) echo "unknown setting"; return 1 ;;
   esac
 }
