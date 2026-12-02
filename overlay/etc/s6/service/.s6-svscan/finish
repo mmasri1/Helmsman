@@ -4,6 +4,8 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 mode=$(cat /run/helmsman-shutdown 2>/dev/null || echo poweroff)
 echo "helmsman: stopping ($mode)"
 kill -TERM -1; sleep 1; kill -KILL -1
+# A clean shutdown: the next boot finds no marker (helmsman-watchdog status, LAST_BOOT=clean).
+rm -f /var/lib/helmsman/watchdog.boot
 sync
 # /var is the only read-write disk filesystem: unmount it (and container mounts under
 # it) cleanly, or at least remount it read-only so the next fsck finds it clean.

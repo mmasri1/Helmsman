@@ -1,0 +1,5 @@
+#!/bin/sh
+exec 2>&1
+# The watchdog (helmsman-watchdog): arm the board's watchdog, or softdog, and feed it, so
+# a node that hangs without panicking is reset. WATCHDOG_TIMEOUT in machine.conf, 0 = off.
+exec helmsman-watchdog run

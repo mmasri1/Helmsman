@@ -1,0 +1,136 @@
+#!/bin/sh
+# helmsman-watchdog: reset the node when it hangs, even when the kernel never panics.
+#
+#   helmsman-watchdog status   # device, driver, timeout, and how the previous boot ended
+#   helmsman-watchdog run      # the watchdog s6 service: arm the watchdog and keep feeding it
+#
+# A watchdog is a timer that resets the machine unless it is fed often enough. `run`
+# loads the driver for the board's watchdog (any module under drivers/watchdog that
+# matches a device), or the kernel's softdog when there is none, then feeds it from
+# userland every WATCHDOG_TIMEOUT/4 seconds. A node that stops scheduling userland
+# stops feeding it and is reset WATCHDOG_TIMEOUT seconds later (machine.conf, default
+# 60; 0 turns it off). softdog is a kernel timer: it catches a stuck userland, not a
+# kernel that hangs with interrupts off. A hardware watchdog catches both.
+#
+# On a trial boot (helmsman-update) GRUB has already cleared try_slot, so a hang that
+# the watchdog resets lands back in the previous slot, the same way a panic does.
+#
+# It also notes how the previous boot ended: /var/lib/helmsman/watchdog.boot holds this
+# boot's id while it runs, and the clean shutdown (stage 3) removes it. Found at the next
+# boot, the previous one ended in a watchdog reset, a panic or a power loss.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# HELMSMAN_ROOT prefixes every path (tests run `status` on the build host).
+R=${HELMSMAN_ROOT-}
+SYS=$R/sys
+STATE=$R/run/helmsman/watchdog.state
+MARK=$R/var/lib/helmsman/watchdog.boot
+BOOT_ID_FILE=$R/proc/sys/kernel/random/boot_id
+
+die() { echo "helmsman-watchdog: $*" >&2; exit 1; }
+usage() { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+say() { echo "watchdog: $*"; }
+
+# The first watchdog the kernel knows about, as its sysfs directory.
+first_wdt() {
+  for d in "$SYS"/class/watchdog/watchdog*; do [ -d "$d" ] && { echo "$d"; return 0; }; done
+  return 1
+}
+# Watchdog modules that match a device on this machine. Two passes: a driver loaded in
+# the first can add the device that a watchdog driver binds to.
+load_drivers() {
+  for pass in 1 2; do
+    for m in $(cat "$SYS"/bus/*/devices/*/modalias 2>/dev/null | sort -u | while read -r a; do
+                 modprobe -R "$a" 2>/dev/null || true
+               done | sort -u); do
+      case $(modinfo -n "$m" 2>/dev/null) in
+        */drivers/watchdog/*) grep -q "^$m " /proc/modules 2>/dev/null || { modprobe "$m" && say "loaded $m"; } ;;
+      esac
+    done
+    first_wdt >/dev/null && return 0
+  done
+  return 0
+}
+# How the previous boot ended, from the marker it left (or did not).
+last_boot() {
+  if [ ! -e "$MARK" ]; then
+    [ -e "$MARK.seen" ] && echo clean || echo unknown
+  else
+    echo unclean
+  fi
+}
+
+cmd_run() {
+  mkdir -p "${STATE%/*}" "${MARK%/*}"
+  boot=$(cat "$BOOT_ID_FILE")
+  # Once per boot, even if s6 restarts this service.
+  if [ ! -e "$STATE.last" ]; then
+    last=$(last_boot "$boot")
+    echo "$last" > "$STATE.last"
+    [ "$last" != unclean ] || say "the previous boot did not shut down cleanly (watchdog reset, panic or power loss)"
+  fi
+  echo "$boot" > "$MARK"; : > "$MARK.seen"; sync "$MARK" 2>/dev/null || true
+
+  t=$(helmsman-config get WATCHDOG_TIMEOUT 2>/dev/null || true)
+  t=${t:-60}
+  if [ "$t" = 0 ]; then
+    printf 'STATE=off\nTIMEOUT=0\n' > "$STATE"
+    say "off (WATCHDOG_TIMEOUT=0), a hung node is not reset"
+    exec sleep infinity
+  fi
+
+  load_drivers
+  kind=hardware
+  if ! d=$(first_wdt); then
+    say "no hardware watchdog found, using softdog (catches a stuck userland, not a hung kernel)"
+    modprobe softdog || true
+    kind=software
+    d=$(first_wdt) || {
+      printf 'STATE=none\nTIMEOUT=%s\n' "$t" > "$STATE"
+      say "no watchdog device, not even softdog; a hung node is not reset"
+      exec sleep infinity
+    }
+  fi
+  dev=/dev/${d##*/}
+  id=$(cat "$d/identity" 2>/dev/null || echo unknown)
+  # WDIOF_CARDRESET (0x20): the driver can tell that this device made the last reset.
+  bs=$(cat "$d/bootstatus" 2>/dev/null || echo 0)
+  case $bs in ''|*[!0-9]*) bs=0 ;; esac
+  if [ $((bs & 32)) -ne 0 ] && [ "$(cat "$STATE.last")" = unclean ]; then
+    echo watchdog > "$STATE.last"; say "$id reset the machine at the end of the previous boot"
+  fi
+  printf 'STATE=armed\nDEVICE=%s\nIDENTITY=%s\nKIND=%s\nTIMEOUT=%s\n' "$dev" "$id" "$kind" "$t" > "$STATE"
+  say "arming $dev ($id, $kind): reset after ${t}s without a feed, fed every $((t / 4))s"
+  # busybox watchdog: -T sets the device's timeout, -t is the feed interval, -F stays in the
+  # foreground for s6. Stopped with SIGTERM it writes the magic close and disarms the device.
+  exec busybox watchdog -F -T "$t" -t "$((t / 4))" "$dev"
+}
+
+cmd_status() {
+  [ -r "$STATE" ] || { echo "STATE=starting"; echo "LAST_BOOT=$(cat "$STATE.last" 2>/dev/null || echo unknown)"; return 0; }
+  st=$(sed -n 's/^STATE=//p' "$STATE")
+  if [ "$st" = armed ]; then
+    dev=$(sed -n 's/^DEVICE=//p' "$STATE"); d=$SYS/class/watchdog/${dev##*/}
+    if [ -r "$d/state" ] && [ "$(cat "$d/state")" != active ]; then st=disarmed; fi
+  fi
+  echo "STATE=$st"
+  grep -E '^(DEVICE|IDENTITY|KIND)=' "$STATE" || true
+  if [ "$st" = armed ] || [ "$st" = disarmed ]; then
+    # What the device itself says (the driver may round the timeout).
+    echo "TIMEOUT=$(cat "$d/timeout" 2>/dev/null || sed -n 's/^TIMEOUT=//p' "$STATE")"
+    [ ! -r "$d/timeleft" ] || echo "TIMELEFT=$(cat "$d/timeleft")"
+  else
+    grep '^TIMEOUT=' "$STATE" || true
+  fi
+  echo "LAST_BOOT=$(cat "$STATE.last" 2>/dev/null || echo unknown)"
+}
+
+cmd=${1-}; [ $# -gt 0 ] && shift
+[ $# -eq 0 ] || usage
+case $cmd in
+  run) cmd_run ;;
+  status) cmd_status ;;
+  -h|--help|help|'') usage ;;
+  *) die "unknown command: $cmd" ;;
+esac
