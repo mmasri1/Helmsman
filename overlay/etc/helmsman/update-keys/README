@@ -1,0 +1,3 @@
+Update keys: Ed25519 public keys, one per *.pub file, put here by make-image.sh (UPDATE_KEYS=).
+With a key here, helmsman-update only installs payloads signed by one of them.
+With none, unsigned updates are accepted.

@@ -2,7 +2,7 @@
 # helmsman-update: A/B updates of the read-only OS, with fallback.
 #
 #   helmsman-update status
-#   helmsman-update install SOURCE [--sha256 HEX] [--no-reboot]   # SOURCE: payload file or http(s) URL
+#   helmsman-update install SOURCE [--sha256 HEX] [--sig FILE] [--no-reboot]   # SOURCE: payload file or http(s) URL
 #   helmsman-update mark-good                 # keep the slot this boot is trying
 #   helmsman-update rollback [--no-reboot]    # boot the other slot from now on
 #   helmsman-update health                    # run at boot: commit a trial once healthy, else reboot back
@@ -13,16 +13,26 @@
 # sets try_slot; GRUB clears try_slot as it boots it, so unless that boot is marked good
 # (by the helmsman-health service once containerd and the kubelet are healthy) the next
 # boot is the old slot again. /var, the data partition, is shared by both slots.
+#
+# Signed updates: an image built with update keys (UPDATE_KEYS= in make-image.sh) holds
+# Ed25519 public keys in /etc/helmsman/update-keys/*.pub, on the read-only root. With keys
+# present, install refuses every payload that has no signature from one of them: SOURCE.sig
+# (or --sig FILE), written by scripts/sign-update.sh, one "helmsman-sig-v1 KEYID BASE64" line
+# per signer, over the payload's sha256. A checksum alone only catches a bad download; the
+# signature says who released it. Keys change the same way the OS does: by an update, signed
+# with a key the running OS still trusts, whose root carries the new set.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 # Test hooks: HELMSMAN_ROOT prefixes state paths; HELMSMAN_CMDLINE, HELMSMAN_SLOT_A/B and
-# HELMSMAN_GRUBENV stand in for /proc/cmdline, the slot partitions and the boot partition.
+# HELMSMAN_GRUBENV stand in for /proc/cmdline, the slot partitions and the boot partition;
+# HELMSMAN_UPDATE_KEYS for the directory of update keys.
 R=${HELMSMAN_ROOT-}
 CMDLINE=${HELMSMAN_CMDLINE:-/proc/cmdline}
 WORK=$R/var/lib/helmsman/update
 CONF=$R/var/lib/helmsman/update.conf
 LOG=$R/var/log/helmsman-update.log
+KEYS=${HELMSMAN_UPDATE_KEYS:-$R/etc/helmsman/update-keys}
 REBOOT=${HELMSMAN_REBOOT:-reboot}
 BOOT_MNT=/run/helmsman/boot
 
@@ -79,6 +89,38 @@ version_of() {
   if [ -n "$v" ] && is_os "$1"; then echo "$v"; else echo empty; fi
 }
 
+# Update keys. Any *.pub file switches signatures on, even one that is not a usable key:
+# a damaged key directory must refuse updates, not quietly accept unsigned ones.
+keys_present() { for k in "$KEYS"/*.pub; do [ -f "$k" ] && return 0; done; return 1; }
+is_key() { openssl pkey -pubin -in "$1" -noout -text 2>/dev/null | grep -q '^ED25519 Public-Key'; }
+key_id() { openssl pkey -pubin -in "$1" -outform DER 2>/dev/null | sha256sum | cut -c1-16; }
+trusted_ids() { for k in "$KEYS"/*.pub; do [ -f "$k" ] && is_key "$k" && key_id "$k"; done; true; }
+# check_sig SUM SIGFILE: die unless SIGFILE holds a signature over SUM by one of the update keys.
+check_sig() {
+  [ -f "$2" ] || die "no such signature file: $2"
+  ids=$(sed -n 's/^helmsman-sig-v1 \([0-9a-f]\{16\}\) [A-Za-z0-9+/=]\{1,\}$/\1/p' "$2" | tr '\n' ' ')
+  [ -n "$ids" ] || die "$2 holds no helmsman-sig-v1 signature"
+  mkdir -p "$R/run"
+  t=$(mktemp -d "$R/run/helmsman-sig.XXXXXX") || die "cannot make a temporary directory in $R/run"
+  printf 'helmsman-update-v1\nsha256:%s\n' "$1" > "$t/msg"
+  good= known=
+  while read -r tag id b64 _; do
+    [ "$tag" = helmsman-sig-v1 ] || continue
+    for k in "$KEYS"/*.pub; do
+      [ -f "$k" ] && is_key "$k" && [ "$(key_id "$k")" = "$id" ] || continue
+      known="$known$id "
+      echo "$b64" | base64 -d > "$t/sig" 2>/dev/null || continue
+      if openssl pkeyutl -verify -pubin -inkey "$k" -rawin -in "$t/msg" -sigfile "$t/sig" >/dev/null 2>&1; then
+        good="$id, ${k##*/}"; break 2
+      fi
+    done
+  done < "$2"
+  rm -rf "$t"
+  [ -n "$good" ] && { say "signature verified (key $good)"; return; }
+  [ -n "$known" ] && die "the signature by key ${known% } does not match this payload (sha256 $1): not installing it"
+  die "signed by key ${ids% }, which this image does not trust (helmsman-update keys): not installing it"
+}
+
 lock() {
   mkdir -p "$R/run"
   exec 9> "$R/run/helmsman-update.lock"
@@ -102,10 +144,11 @@ cmd_status() {
 }
 
 cmd_install() {
-  src= want= no_reboot=
+  src= want= sig= no_reboot= sig_done=
   while [ $# -gt 0 ]; do
     case $1 in
       --sha256) want=${2-}; shift 2 ;;
+      --sig) sig=${2-}; [ -n "$sig" ] || die "--sig needs a file"; shift 2 ;;
       --no-reboot) no_reboot=1; shift ;;
       -*) die "unknown argument: $1" ;;
       *) [ -z "$src" ] || die "only one SOURCE"; src=$1; shift ;;
@@ -124,27 +167,45 @@ cmd_install() {
   case $src in
     http://*|https://*)
       mkdir -p "$WORK"; file=$WORK/payload.ext4; fetched=1
-      trap 'rm -f "$WORK/payload.ext4" "$WORK/payload.part"; umount "$BOOT_MNT" 2>/dev/null || true' EXIT
+      trap 'rm -f "$WORK/payload.ext4" "$WORK/payload.part" "$WORK/payload.sig"; umount "$BOOT_MNT" 2>/dev/null || true' EXIT
       if [ -z "$want" ]; then
         want=$(curl -fsSL --max-time 30 "$src.sha256" 2>/dev/null | head -1 | cut -d' ' -f1)
         [ -n "$want" ] || die "no --sha256 given and no $src.sha256: refusing an unverified download"
+      fi
+      echo "$want" | grep -Eq '^[0-9a-fA-F]{64}$' || die "--sha256 must be 64 hex chars"
+      want=$(echo "$want" | tr 'A-F' 'a-f')
+      if [ -z "$sig" ] && curl -fsSL --max-time 30 --max-filesize 65536 -o "$WORK/payload.sig" "$src.sig" 2>/dev/null; then
+        sig=$WORK/payload.sig
+      fi
+      # The signature covers the checksum, so a payload nobody signed is refused before the download.
+      if keys_present; then
+        [ -n "$sig" ] || die "no --sig given and no $src.sig: this image only installs signed updates"
+        check_sig "$want" "$sig"; sig_done=1
       fi
       say "downloading $src"
       curl -fSL --retry 3 --connect-timeout 20 -o "$WORK/payload.part" "$src" || die "download of $src failed"
       mv "$WORK/payload.part" "$file" ;;
     *)
       [ -f "$file" ] || die "no such payload: $file"
-      if [ -z "$want" ] && [ -f "$file.sha256" ]; then want=$(head -1 "$file.sha256" | cut -d' ' -f1); fi ;;
+      if [ -z "$want" ] && [ -f "$file.sha256" ]; then want=$(head -1 "$file.sha256" | cut -d' ' -f1); fi
+      if [ -z "$sig" ] && [ -f "$file.sig" ]; then sig=$file.sig; fi ;;
   esac
 
-  # 2. Verify: checksum, then that it is a Helmsman root filesystem that fits the slot.
+  # 2. Verify: checksum, signature, then that it is a Helmsman root filesystem that fits the slot.
+  got=$(sha256sum "$file" | cut -d' ' -f1)
   if [ -n "$want" ]; then
     echo "$want" | grep -Eq '^[0-9a-fA-F]{64}$' || die "--sha256 must be 64 hex chars"
-    got=$(sha256sum "$file" | cut -d' ' -f1)
     [ "$got" = "$(echo "$want" | tr 'A-F' 'a-f')" ] || die "sha256 mismatch: expected $want, got $got"
     say "payload sha256 verified ($got)"
+  fi
+  if keys_present; then
+    if [ -z "$sig_done" ]; then
+      [ -n "$sig" ] || die "no --sig given and no $file.sig: this image only installs signed updates"
+      check_sig "$got" "$sig"
+    fi
   else
-    say "warning: $file has no checksum (--sha256 or $file.sha256); not verified"
+    [ -n "$want" ] || say "warning: $file has no checksum (--sha256 or $file.sha256); not verified"
+    [ -z "$sig" ] || say "note: this image carries no update keys, so the signature was not checked"
   fi
   dumpe2fs -h "$file" 2>/dev/null | grep -q '^Filesystem magic number: *0xEF53' || die "payload is not an ext4 filesystem image"
   is_os "$file" || die "payload is not a Helmsman root filesystem (needs /etc/helmsman-release, /usr/sbin/init, /vmlinuz, /initrd.img)"
