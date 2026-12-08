@@ -7,6 +7,8 @@
 #     gets healthy, so helmsman-health reboots and GRUB is back on slot B (v2),
 #  4. rollback flips the default without a reboot; mark-good flips it back.
 # The update payloads are made from build/helmsman-root.ext4 with debugfs (no root needed).
+# These updates are unsigned: update keys baked into the image (UPDATE_KEYS) are taken out
+# of the copy and the payloads first. Signed updates have test-signed-update-boot.sh.
 # TIMEOUT is per phase (seconds).
 cd "$(dirname "$0")/.."
 export PATH="$PATH:/usr/sbin:/sbin"
@@ -24,13 +26,15 @@ V2=$V1-update V3=$V1-broken
 
 # Payloads: the image's own root with a new VERSION; v3 also gets a kubelet that cannot start.
 rm -rf "$WWW" "$FIFO"; mkdir -p "$WWW"; mkfifo "$FIFO"; : > "$LOG"
+# debugfs commands that remove the update keys of filesystem $1.
+drop_keys() { debugfs -R 'ls -p /etc/helmsman/update-keys' "$1" 2>/dev/null | awk -F/ '$6 ~ /\.pub$/ {print "rm /etc/helmsman/update-keys/" $6}'; }
 mkpayload() { # name version [debugfs commands...]
   local name=$1 ver=$2 out=$WWW/$1.ext4; shift 2
   cp --sparse=always "$PAYLOAD" "$out"
   printf 'NAME=Helmsman\nVERSION=%s\n' "$ver" > "$WWW/release"
   { echo "rm /etc/helmsman-release"; echo "write $WWW/release /etc/helmsman-release"
     echo "sif /etc/helmsman-release uid 0"; echo "sif /etc/helmsman-release gid 0"
-    for c in "$@"; do echo "$c"; done; } > "$WWW/cmds"
+    drop_keys "$out"; for c in "$@"; do echo "$c"; done; } > "$WWW/cmds"
   debugfs -w -f "$WWW/cmds" "$out" >/dev/null 2>&1
   [ "$(debugfs -R 'cat /etc/helmsman-release' "$out" 2>/dev/null | sed -n 's/^VERSION=//p')" = "$ver" ] || fail "could not make payload $name"
   (cd "$WWW" && sha256sum "$name.ext4" > "$name.ext4.sha256")
@@ -46,6 +50,10 @@ echo "ok: payloads $V2 and $V3 (broken kubelet)"
 python3 -m http.server "$PORT" --directory "$WWW" >/dev/null 2>&1 &
 HPID=$!
 cp --sparse=always build/helmsman.img "$TESTIMG"
+SLOT_A="$TESTIMG?offset=$(( $(sfdisk -l -o Start "$TESTIMG" | tail -3 | head -1) * 512 ))"
+drop_keys "$SLOT_A" > "$WWW/cmds"
+[ ! -s "$WWW/cmds" ] || { debugfs -w -f "$WWW/cmds" "$SLOT_A" >/dev/null 2>&1; echo "ok: update keys removed from the test copy"; }
+rm -f "$WWW/cmds"
 IMG=$TESTIMG scripts/run-qemu.sh < "$FIFO" > "$LOG" 2>&1 &
 QPID=$!
 exec 3> "$FIFO"
