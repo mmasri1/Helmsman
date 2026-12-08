@@ -7,6 +7,7 @@
 #   p4 helmsman-data    /var, read-write
 # It also writes the update payload: build/helmsman-root.ext4 (+ .sha256), the slot A
 # filesystem shrunk to fit, which `helmsman-update install` writes into the other slot.
+# With UPDATE_SIGN_KEY it is signed too (+ .sig).
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 cd "$(dirname "$0")/.."
@@ -28,6 +29,12 @@ MACHINE_CONF=${MACHINE_CONF:-}
 # Optional: an authorized_keys file (public keys only; see helmsman-config ssh-key) seeded onto
 # the data partition, so SSH key logins work from the first boot.
 AUTHORIZED_KEYS=${AUTHORIZED_KEYS:-}
+# Optional: update keys (Ed25519 public keys from scripts/sign-update.sh keygen; one file, or
+# a directory of *.pub) baked into the read-only root. An image with keys only installs
+# updates signed by one of them, and so does every update made from it.
+UPDATE_KEYS=${UPDATE_KEYS:-}
+# Optional: the private key that signs this build's update payload (build/helmsman-root.ext4.sig).
+UPDATE_SIGN_KEY=${UPDATE_SIGN_KEY:-}
 
 [ -d "$ROOTFS" ] || { echo "run scripts/build-rootfs.sh first" >&2; exit 1; }
 if [ -n "$JOIN_ENV" ]; then
@@ -44,6 +51,22 @@ fi
 if [ -n "$AUTHORIZED_KEYS" ]; then
   sh overlay/usr/sbin/helmsman-config ssh-key check "$AUTHORIZED_KEYS" || exit 1
 fi
+update_keys=()
+if [ -n "$UPDATE_KEYS" ]; then
+  if [ -d "$UPDATE_KEYS" ]; then update_keys=("$UPDATE_KEYS"/*.pub); else update_keys=("$UPDATE_KEYS"); fi
+  for k in "${update_keys[@]}"; do
+    [ -f "$k" ] || { echo "UPDATE_KEYS: no such key: $k" >&2; exit 1; }
+    # A private key must never reach an image: only the public half belongs on a node.
+    grep -q 'PRIVATE KEY' "$k" && { echo "UPDATE_KEYS: $k is a private key; give its .pub" >&2; exit 1; }
+    openssl pkey -pubin -in "$k" -noout -text 2>/dev/null | grep -q '^ED25519 Public-Key' \
+      || { echo "UPDATE_KEYS: $k is not an Ed25519 public key (scripts/sign-update.sh keygen)" >&2; exit 1; }
+  done
+fi
+if [ -n "$UPDATE_SIGN_KEY" ]; then
+  sign_id=$(scripts/sign-update.sh keyid "$UPDATE_SIGN_KEY") || exit 1
+  openssl pkey -in "$UPDATE_SIGN_KEY" -noout 2>/dev/null || { echo "UPDATE_SIGN_KEY: $UPDATE_SIGN_KEY is not a private key" >&2; exit 1; }
+  [ ${#update_keys[@]} -gt 0 ] || echo "note: UPDATE_SIGN_KEY without UPDATE_KEYS: the payload is signed, but this image itself installs unsigned updates" >&2
+fi
 LOOP=
 cleanup() {
   set +e
@@ -53,7 +76,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -f "$IMG" "$PAYLOAD" "$PAYLOAD.sha256"; truncate -s "$SIZE" "$IMG"
+rm -f "$IMG" "$PAYLOAD" "$PAYLOAD.sha256" "$PAYLOAD.sig"; truncate -s "$SIZE" "$IMG"
 a=$((1 + BOOT_MIB)); b=$((a + SLOT_MIB)); d=$((b + SLOT_MIB))
 sudo parted -s "$IMG" mklabel msdos \
   mkpart primary ext2 1MiB "${a}MiB" set 1 boot on \
@@ -84,6 +107,16 @@ NAME=Helmsman
 VERSION=$VERSION
 BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 R
+# The update keys are this build's alone: none from an earlier build's rootfs, none unasked for.
+sudo install -d -m 0755 -o 0 -g 0 "$MNT/etc/helmsman/update-keys"
+sudo find "$MNT/etc/helmsman/update-keys" -name '*.pub' -delete
+key_ids=
+for k in "${update_keys[@]}"; do
+  name=$(basename "$k" .pub); name=${name%.key}
+  sudo install -m 0644 -o 0 -g 0 "$k" "$MNT/etc/helmsman/update-keys/$name.pub"
+  key_ids="$key_ids $(scripts/sign-update.sh keyid "$k")"
+done
+[ -z "$key_ids" ] || echo "update keys:$key_ids: this image only installs updates signed by one of them"
 if [ -n "$JOIN_ENV" ]; then
   sudo install -d -m 0755 "$MNT/var/lib/helmsman"
   sudo install -m 0600 -o 0 -g 0 "$JOIN_ENV" "$MNT/var/lib/helmsman/join.env"
@@ -158,5 +191,12 @@ resize2fs -M "$PAYLOAD" 2>/dev/null
 e2label "$PAYLOAD" helmsman-root
 tune2fs -U random "$PAYLOAD" >/dev/null   # never share a UUID with slot A
 (cd build && sha256sum "${PAYLOAD##*/}" > "${PAYLOAD##*/}.sha256")
+if [ -n "$UPDATE_SIGN_KEY" ]; then
+  scripts/sign-update.sh sign "$UPDATE_SIGN_KEY" "$PAYLOAD"
+  case " $key_ids " in *" $sign_id "*|"  ") ;; *)
+    echo "note: the payload is signed by $sign_id, which is not among this image's own update keys" >&2 ;; esac
+elif [ -n "$key_ids" ]; then
+  echo "note: this payload is unsigned; sign it with scripts/sign-update.sh sign KEY $PAYLOAD before nodes will install it" >&2
+fi
 echo "image ready: $IMG ($(du -h "$IMG" | cut -f1) used of $SIZE), version $VERSION"
 echo "update payload: $PAYLOAD ($(du -h --apparent-size "$PAYLOAD" | cut -f1)), $(cut -c1-16 "$PAYLOAD.sha256")..."
