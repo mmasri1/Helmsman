@@ -53,7 +53,7 @@ case $cmd in
     if [ -f "$payload.sha256" ]; then
       [ "$(head -1 "$payload.sha256" | cut -d' ' -f1)" = "$sum" ] || die "$payload.sha256 does not match $payload"
     else
-      (cd "$(dirname "$payload")" && sha256sum "$(basename "$payload")" > "$(basename "$payload").sha256")
+      echo "$sum  $(basename "$payload")" > "$payload.sha256"
     fi
     t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
     printf 'helmsman-update-v1\nsha256:%s\n' "$sum" > "$t/msg"
