@@ -6,6 +6,8 @@
 #   helmsman-update mark-good                 # keep the slot this boot is trying
 #   helmsman-update rollback [--no-reboot]    # boot the other slot from now on
 #   helmsman-update health                    # run at boot: commit a trial once healthy, else reboot back
+#   helmsman-update keys                      # the update keys this OS trusts, and whether signatures are required
+#   helmsman-update verify FILE [--sha256 HEX] [--sig FILE]   # check a payload file as install would, and change nothing
 #
 # The disk has two root slots (A = partition 2, B = partition 3) and GRUB on partition 1.
 # GRUB's environment block holds `slot` (what boots by default) and `try_slot` (boot this
@@ -41,7 +43,7 @@ say() {
   echo "helmsman-update: $*"
   { mkdir -p "${LOG%/*}" && echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$LOG"; } 2>/dev/null || true
 }
-usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 other() { if [ "$1" = a ]; then echo b; else echo a; fi; }
 
 booted_slot() {
@@ -229,6 +231,47 @@ cmd_install() {
   maybe_reboot "$no_reboot" "slot $target ($ver) will be tried on the next boot; slot $booted stays the default until it is marked good"
 }
 
+cmd_keys() {
+  if keys_present; then echo "SIGNED_UPDATES=required"; else echo "SIGNED_UPDATES=off"; fi
+  for k in "$KEYS"/*.pub; do
+    [ -f "$k" ] || continue
+    if is_key "$k"; then echo "KEY=$(key_id "$k") ${k##*/}"; else echo "INVALID=${k##*/}"; fi
+  done
+}
+
+# The checks of install that need no slot: checksum, signature, and that it is a Helmsman OS.
+cmd_verify() {
+  file= want= sig=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --sha256) want=${2-}; shift 2 ;;
+      --sig) sig=${2-}; [ -n "$sig" ] || die "--sig needs a file"; shift 2 ;;
+      -*) die "unknown argument: $1" ;;
+      *) [ -z "$file" ] || die "only one FILE"; file=$1; shift ;;
+    esac
+  done
+  [ -n "$file" ] || usage
+  [ -f "$file" ] || die "no such payload: $file"
+  if [ -z "$want" ] && [ -f "$file.sha256" ]; then want=$(head -1 "$file.sha256" | cut -d' ' -f1); fi
+  if [ -z "$sig" ] && [ -f "$file.sig" ]; then sig=$file.sig; fi
+  LOG=/dev/null   # nothing was installed: keep it out of the update log
+  got=$(sha256sum "$file" | cut -d' ' -f1)
+  if [ -n "$want" ]; then
+    echo "$want" | grep -Eq '^[0-9a-fA-F]{64}$' || die "--sha256 must be 64 hex chars"
+    [ "$got" = "$(echo "$want" | tr 'A-F' 'a-f')" ] || die "sha256 mismatch: expected $want, got $got"
+    say "payload sha256 verified ($got)"
+  fi
+  if keys_present; then
+    [ -n "$sig" ] || die "no --sig given and no $file.sig: this image only installs signed updates"
+    check_sig "$got" "$sig"
+  else
+    say "note: no update keys here, so signatures are not checked"
+  fi
+  dumpe2fs -h "$file" 2>/dev/null | grep -q '^Filesystem magic number: *0xEF53' || die "payload is not an ext4 filesystem image"
+  is_os "$file" || die "payload is not a Helmsman root filesystem (needs /etc/helmsman-release, /usr/sbin/init, /vmlinuz, /initrd.img)"
+  echo "helmsman-update: $file is Helmsman $(version_of "$file") and would be installed"
+}
+
 cmd_mark_good() {
   lock
   booted=$(booted_slot); boot_open rw
@@ -284,6 +327,8 @@ case $cmd in
   mark-good) cmd_mark_good ;;
   rollback) cmd_rollback "$@" ;;
   health) cmd_health ;;
+  keys) cmd_keys ;;
+  verify) cmd_verify "$@" ;;
   -h|--help|help) usage ;;
   *) die "unknown command: $cmd" ;;
 esac

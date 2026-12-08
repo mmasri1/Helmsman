@@ -3,6 +3,7 @@
 #
 #   scripts/sign-update.sh keygen KEY                # new Ed25519 key pair: KEY (private) and KEY.pub
 #   scripts/sign-update.sh sign KEY PAYLOAD [--append]   # write PAYLOAD.sig (and PAYLOAD.sha256 if missing)
+#   scripts/sign-update.sh verify PAYLOAD PUB...     # is PAYLOAD.sig good for one of these public keys?
 #   scripts/sign-update.sh keyid KEY|KEY.pub         # the 16 hex chars that name a key
 #
 # The private key stays with whoever releases updates. The public key goes into the image
@@ -15,8 +16,9 @@
 # old and the new key while nodes move from one to the other.
 # Needs openssl 3 on the host.
 set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "sign-update: $*" >&2; exit 1; }
-usage() { sed -n '4,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '4,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 is_private() { openssl pkey -in "$1" -noout -text 2>/dev/null | grep -q '^ED25519 Private-Key'; }
 is_public()  { openssl pkey -pubin -in "$1" -noout -text 2>/dev/null | grep -q '^ED25519 Public-Key'; }
@@ -65,6 +67,20 @@ case $cmd in
       echo "$line" > "$payload.sig"
     fi
     echo "signed $payload with key $id: $payload.sig ($(grep -c '^helmsman-sig-v1 ' "$payload.sig") signature(s))"
+    ;;
+  verify)
+    [ $# -ge 2 ] || usage
+    payload=$1; shift
+    [ -f "$payload" ] || die "no such payload: $payload"
+    # The check itself is the node's: helmsman-update verify, pointed at these keys.
+    t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+    mkdir "$t/keys"
+    n=0
+    for pub in "$@"; do
+      is_public "$pub" || die "$pub is not an Ed25519 public key"
+      n=$((n+1)); cp "$pub" "$t/keys/$n-$(basename "$pub" .pub).pub"
+    done
+    HELMSMAN_ROOT=$t HELMSMAN_UPDATE_KEYS=$t/keys sh "$here/../overlay/usr/sbin/helmsman-update" verify "$payload"
     ;;
   keyid)
     [ $# -eq 1 ] || usage
