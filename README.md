@@ -7,6 +7,7 @@ A tiny, read-only Debian-based OS whose only job is to run Kubernetes pods.
 - containerd + kubelet, nothing more
 - Read-only root; all state lives on a data partition at `/var`
 - A/B updates that roll back by themselves if the node does not come up healthy
+- Signed updates: a node only installs an OS image signed by a key it was built with
 - One image for every machine: per-machine settings are kept on `/var`
 - Rotated service logs, key-only SSH, and a watchdog that resets a hung node
 
@@ -32,6 +33,22 @@ helmsman-update install https://updates.example/helmsman-root.ext4
 helmsman-update status
 helmsman-update rollback
 ```
+
+## Signed updates
+Make a key pair once, build the image with the public key, and sign each update with the private key:
+```sh
+scripts/sign-update.sh keygen release.key      # release.key (keep it safe) and release.key.pub
+UPDATE_KEYS=release.key.pub UPDATE_SIGN_KEY=release.key scripts/make-image.sh
+```
+This writes `build/helmsman-root.ext4.sig`. Put it next to the payload and its `.sha256` on the update server.
+
+A node built with a key refuses any update that is not signed by it, before it downloads anything. A node built without keys accepts unsigned updates, as before.
+```sh
+helmsman-update keys                 # the keys this node trusts
+helmsman-update verify payload.ext4  # check a payload without installing it
+```
+
+To change the key, ship an update that is signed with the old key and built with the new one (`UPDATE_KEYS` also takes a directory of `.pub` files). `scripts/sign-update.sh sign KEY PAYLOAD --append` adds a second signature, for when some nodes trust the old key and some the new.
 
 Configure the machine (applies on the next boot):
 ```sh
