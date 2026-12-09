@@ -1,0 +1,5 @@
+#!/bin/sh
+exec 2>&1
+# Automatic updates (helmsman-update agent): follow UPDATE_CHANNEL from machine.conf, and
+# install a new OS from it inside UPDATE_WINDOW. Without a channel it only looks again later.
+exec helmsman-update agent

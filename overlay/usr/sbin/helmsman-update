@@ -10,6 +10,7 @@
 #   helmsman-update verify FILE [--sha256 HEX] [--sig FILE]   # check a payload file as install would, and change nothing
 #   helmsman-update check [--channel URL]     # what the update channel offers, and whether this node would take it
 #   helmsman-update auto [--channel URL] [--now] [--no-reboot]   # install the channel's version if it is another one
+#   helmsman-update agent                     # run by the update-agent service: auto every UPDATE_INTERVAL minutes
 #
 # The disk has two root slots (A = partition 2, B = partition 3) and GRUB on partition 1.
 # GRUB's environment block holds `slot` (what boots by default) and `try_slot` (boot this
@@ -58,7 +59,7 @@ say() {
   echo "helmsman-update: $*"
   { mkdir -p "${LOG%/*}" && echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$LOG"; } 2>/dev/null || true
 }
-usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 other() { if [ "$1" = a ]; then echo b; else echo a; fi; }
 
 booted_slot() {
@@ -403,6 +404,28 @@ cmd_auto() {
   maybe_reboot "$no_reboot" "$CH_VERSION from the channel will be tried on the next boot"
 }
 
+# The update-agent service. The first check comes 1-10 minutes after boot (CHECK_DELAY=SECONDS
+# in update.conf fixes it), then one every UPDATE_INTERVAL minutes plus up to 10% at random,
+# so a fleet booted at once does not hit the update server at once. Settings are read again
+# before every check, so helmsman-config set UPDATE_CHANNEL=... needs no reboot here.
+rand() { echo $(( $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % ($1 + 1) )); }
+cmd_agent() {
+  d=$(conf CHECK_DELAY '')
+  [ -n "$d" ] || d=$((60 + $(rand 540)))
+  echo "helmsman-update agent: first check in ${d}s"
+  sleep "$d"
+  while :; do
+    i=$(cfg_get UPDATE_INTERVAL); i=${i:-360}
+    if [ -n "$(cfg_get UPDATE_CHANNEL)" ]; then
+      sh "$0" auto || echo "helmsman-update agent: the check failed; trying again in $i min"
+    else
+      echo "helmsman-update agent: no UPDATE_CHANNEL set; looking again in $i min"
+    fi
+    [ -z "${HELMSMAN_AGENT_ONCE-}" ] || return 0
+    sleep $((i * 60 + $(rand $((i * 6)))))
+  done
+}
+
 cmd_mark_good() {
   lock
   booted=$(booted_slot); boot_open rw
@@ -462,6 +485,7 @@ case $cmd in
   verify) cmd_verify "$@" ;;
   check) cmd_check "$@" ;;
   auto) cmd_auto "$@" ;;
+  agent) cmd_agent ;;
   -h|--help|help) usage ;;
   *) die "unknown command: $cmd" ;;
 esac
