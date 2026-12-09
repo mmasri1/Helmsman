@@ -7,7 +7,9 @@
 #   p4 helmsman-data    /var, read-write
 # It also writes the update payload: build/helmsman-root.ext4 (+ .sha256), the slot A
 # filesystem shrunk to fit, which `helmsman-update install` writes into the other slot.
-# With UPDATE_SIGN_KEY it is signed too (+ .sig).
+# With UPDATE_SIGN_KEY it is signed too (+ .sig). build/latest is the update channel file
+# that names this payload: publish it last, next to the payload, for nodes that follow it
+# (UPDATE_CHANNEL in helmsman-config; see helmsman-update auto).
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 cd "$(dirname "$0")/.."
@@ -76,7 +78,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-rm -f "$IMG" "$PAYLOAD" "$PAYLOAD.sha256" "$PAYLOAD.sig"; truncate -s "$SIZE" "$IMG"
+rm -f "$IMG" "$PAYLOAD" "$PAYLOAD.sha256" "$PAYLOAD.sig" build/latest; truncate -s "$SIZE" "$IMG"
 a=$((1 + BOOT_MIB)); b=$((a + SLOT_MIB)); d=$((b + SLOT_MIB))
 sudo parted -s "$IMG" mklabel msdos \
   mkpart primary ext2 1MiB "${a}MiB" set 1 boot on \
@@ -198,5 +200,8 @@ if [ -n "$UPDATE_SIGN_KEY" ]; then
 elif [ -n "$key_ids" ]; then
   echo "note: this payload is unsigned; sign it with scripts/sign-update.sh sign KEY $PAYLOAD before nodes will install it" >&2
 fi
+printf 'helmsman-channel-v1\nVERSION=%s\nPAYLOAD=%s\nSHA256=%s\n' "$VERSION" "${PAYLOAD##*/}" \
+  "$(cut -d' ' -f1 "$PAYLOAD.sha256")" > build/latest
 echo "image ready: $IMG ($(du -h "$IMG" | cut -f1) used of $SIZE), version $VERSION"
 echo "update payload: $PAYLOAD ($(du -h --apparent-size "$PAYLOAD" | cut -f1)), $(cut -c1-16 "$PAYLOAD.sha256")..."
+echo "update channel: build/latest names $VERSION"
