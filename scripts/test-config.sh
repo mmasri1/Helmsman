@@ -93,5 +93,17 @@ expect_fail "WATCHDOG_TIMEOUT with a leading zero refused" "from 10 to 600" set 
 check "WATCHDOG_TIMEOUT saved" 'cfg set WATCHDOG_TIMEOUT=30 && [ "$(get WATCHDOG_TIMEOUT)" = 30 ]'
 check "WATCHDOG_TIMEOUT=0 (off) saved" 'cfg set WATCHDOG_TIMEOUT=0 && [ "$(get WATCHDOG_TIMEOUT)" = 0 ] && cfg check'
 
+# Update channel settings (helmsman-update agent).
+check "UPDATE_CHANNEL, UPDATE_INTERVAL and UPDATE_WINDOW saved" 'cfg set UPDATE_CHANNEL=https://updates.example:8443/stable/latest UPDATE_INTERVAL=60 UPDATE_WINDOW=22:30-04:00 && [ "$(get UPDATE_CHANNEL)|$(get UPDATE_INTERVAL)|$(get UPDATE_WINDOW)" = "https://updates.example:8443/stable/latest|60|22:30-04:00" ]'
+expect_fail "UPDATE_CHANNEL that is not http(s) refused" "http(s) URL of a channel manifest" set UPDATE_CHANNEL=ftp://updates.example/latest
+expect_fail "UPDATE_CHANNEL with shell characters refused" "http(s) URL" set 'UPDATE_CHANNEL=https://x.example/$(id)'
+expect_fail "UPDATE_CHANNEL with a query string refused" "http(s) URL" set 'UPDATE_CHANNEL=https://x.example/latest?a=1&b=2'
+expect_fail "UPDATE_INTERVAL under 5 minutes refused" "from 5 to 10080" set UPDATE_INTERVAL=4
+expect_fail "UPDATE_INTERVAL over a week refused" "from 5 to 10080" set UPDATE_INTERVAL=10081
+expect_fail "UPDATE_WINDOW with a bad hour refused" "HH:MM-HH:MM" set UPDATE_WINDOW=24:00-02:00
+expect_fail "UPDATE_WINDOW without an end refused" "HH:MM-HH:MM" set UPDATE_WINDOW=02:00
+expect_fail "UPDATE_WINDOW of no length refused" "HH:MM-HH:MM" set UPDATE_WINDOW=02:00-02:00
+check "update settings unset" 'cfg unset UPDATE_CHANNEL UPDATE_INTERVAL UPDATE_WINDOW && [ -z "$(get UPDATE_CHANNEL)$(get UPDATE_INTERVAL)$(get UPDATE_WINDOW)" ]'
+
 echo "$pass passed, $failed failed"
 [ $failed -eq 0 ] && echo PASS
