@@ -8,6 +8,8 @@
 #   helmsman-update health                    # run at boot: commit a trial once healthy, else reboot back
 #   helmsman-update keys                      # the update keys this OS trusts, and whether signatures are required
 #   helmsman-update verify FILE [--sha256 HEX] [--sig FILE]   # check a payload file as install would, and change nothing
+#   helmsman-update check [--channel URL]     # what the update channel offers, and whether this node would take it
+#   helmsman-update auto [--channel URL] [--now] [--no-reboot]   # install the channel's version if it is another one
 #
 # The disk has two root slots (A = partition 2, B = partition 3) and GRUB on partition 1.
 # GRUB's environment block holds `slot` (what boots by default) and `try_slot` (boot this
@@ -23,6 +25,19 @@
 # per signer, over the payload's sha256. A checksum alone only catches a bad download; the
 # signature says who released it. Keys change the same way the OS does: by an update, signed
 # with a key the running OS still trusts, whose root carries the new set.
+#
+# Update channel: a small text file next to the payloads (make-image.sh writes build/latest),
+#   helmsman-channel-v1
+#   VERSION=20261209-abc1234
+#   PAYLOAD=helmsman-root.ext4      (relative to the channel's URL, or a full http(s) URL)
+#   SHA256=<64 hex>
+# A node follows the channel in UPDATE_CHANNEL (helmsman-config): auto installs whatever
+# version the channel names when it is not the one running, so publishing an older build
+# rolls nodes back too. The channel itself needs no signature: the payload must still pass
+# every check of install (checksum, signature with update keys, a Helmsman root of exactly
+# that VERSION). auto only installs inside UPDATE_WINDOW, never during a trial, and never
+# twice the same version that did not stay: a trial that fell back is remembered in
+# /var/lib/helmsman/update/failed, so a broken release does not reboot a node in a loop.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -43,7 +58,7 @@ say() {
   echo "helmsman-update: $*"
   { mkdir -p "${LOG%/*}" && echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$LOG"; } 2>/dev/null || true
 }
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 other() { if [ "$1" = a ]; then echo b; else echo a; fi; }
 
 booted_slot() {
@@ -146,10 +161,11 @@ cmd_status() {
 }
 
 cmd_install() {
-  src= want= sig= no_reboot= sig_done=
+  src= want= sig= no_reboot= sig_done= expect=
   while [ $# -gt 0 ]; do
     case $1 in
       --sha256) want=${2-}; shift 2 ;;
+      --expect-version) expect=${2-}; shift 2 ;;
       --sig) sig=${2-}; [ -n "$sig" ] || die "--sig needs a file"; shift 2 ;;
       --no-reboot) no_reboot=1; shift ;;
       -*) die "unknown argument: $1" ;;
@@ -214,6 +230,7 @@ cmd_install() {
   need=$(dev_size "$file") have=$(dev_size "$dev")
   [ "$need" -le "$have" ] || die "payload ($need bytes) does not fit slot $target ($have bytes)"
   ver=$(version_of "$file")
+  [ -z "$expect" ] || [ "$ver" = "$expect" ] || die "payload is Helmsman $ver, but $expect was expected: not installing it"
 
   # 3. Write the inactive slot. GRUB still boots the current slot until try_slot is set,
   #    so a power cut here only leaves a half-written slot that nothing boots.
@@ -270,6 +287,120 @@ cmd_verify() {
   dumpe2fs -h "$file" 2>/dev/null | grep -q '^Filesystem magic number: *0xEF53' || die "payload is not an ext4 filesystem image"
   is_os "$file" || die "payload is not a Helmsman root filesystem (needs /etc/helmsman-release, /usr/sbin/init, /vmlinuz, /initrd.img)"
   echo "helmsman-update: $file is Helmsman $(version_of "$file") and would be installed"
+}
+
+# Update channel.
+cfg_get() { ${HELMSMAN_CONFIG:-helmsman-config} get "$1" 2>/dev/null || true; }
+URL_RE='^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~%+/-]*)?$'
+channel_url() { # --channel value or UPDATE_CHANNEL
+  u=${1:-$(cfg_get UPDATE_CHANNEL)}
+  [ -n "$u" ] || die "no update channel: set one with helmsman-config set UPDATE_CHANNEL=URL, or pass --channel URL"
+  echo "$u" | grep -Eq "$URL_RE" || die "not a channel URL: $u"
+  echo "$u"
+}
+# fetch_channel URL: set CH_VERSION, CH_PAYLOAD (a full URL) and CH_SHA256, or die.
+fetch_channel() {
+  mkdir -p "$WORK"
+  curl -fsSL --max-time 30 --max-filesize 65536 -o "$WORK/channel" "$1" 2>/dev/null \
+    || die "cannot fetch the update channel $1"
+  [ "$(head -1 "$WORK/channel" | tr -d '\r')" = helmsman-channel-v1 ] || die "$1 is not a Helmsman update channel (no helmsman-channel-v1 line)"
+  ch() { tr -d '\r' < "$WORK/channel" | sed -n "s/^$1=//p" | tail -1; }
+  CH_VERSION=$(ch VERSION) CH_PAYLOAD=$(ch PAYLOAD) CH_SHA256=$(ch SHA256)
+  echo "$CH_VERSION" | grep -Eq '^[A-Za-z0-9._+-]{1,64}$' || die "channel $1: VERSION is missing or not a version"
+  echo "$CH_SHA256" | grep -Eq '^[0-9a-fA-F]{64}$' || die "channel $1: SHA256 is missing or not 64 hex chars"
+  CH_SHA256=$(echo "$CH_SHA256" | tr 'A-F' 'a-f')
+  case $CH_PAYLOAD in
+    http://*|https://*) echo "$CH_PAYLOAD" | grep -Eq "$URL_RE" || die "channel $1: PAYLOAD is not a plain http(s) URL" ;;
+    *) echo "$CH_PAYLOAD" | grep -Eq '^[A-Za-z0-9._-]{1,128}$' && [ "${CH_PAYLOAD#.}" = "$CH_PAYLOAD" ] \
+         || die "channel $1: PAYLOAD must be a file name next to the channel or an http(s) URL"
+       CH_PAYLOAD=${1%/*}/$CH_PAYLOAD ;;
+  esac
+}
+is_failed() { [ -f "$WORK/failed" ] && grep -qxF "$1" "$WORK/failed"; }
+# The last update auto installed: kept if it is what runs now, otherwise its trial fell back.
+settle_attempt() { # running-version
+  [ -f "$WORK/attempt" ] || return 0
+  a=$(cat "$WORK/attempt")
+  if [ "$a" = "$1" ]; then
+    say "the update to $a was kept"
+  else
+    say "the update to $a did not stay (running $1); it will not be installed again by auto"
+    { cat "$WORK/failed" 2>/dev/null || true; echo "$a"; } | tail -20 > "$WORK/failed.new"
+    mv "$WORK/failed.new" "$WORK/failed"
+  fi
+  rm -f "$WORK/attempt"
+}
+hm() { echo $(( $(echo "$1" | cut -c1-2 | sed 's/^0//') * 60 + $(echo "$1" | cut -c4-5 | sed 's/^0//') )); }
+in_window() { # UPDATE_WINDOW (HH:MM-HH:MM, UTC, may wrap midnight); empty = always
+  [ -n "$1" ] || return 0
+  n=$(hm "${HELMSMAN_NOW:-$(date -u +%H:%M)}") s=$(hm "${1%-*}") e=$(hm "${1#*-}")
+  if [ "$s" -lt "$e" ]; then [ "$n" -ge "$s" ] && [ "$n" -lt "$e" ]; else [ "$n" -ge "$s" ] || [ "$n" -lt "$e" ]; fi
+}
+# Read the slot state, then let go of the boot partition (install mounts it itself).
+slot_state() {
+  booted=$(booted_slot); boot_open ro
+  def=$(default_slot); try=$(env_get try_slot)
+  running=$(version_of "$(slot_dev "$booted")")
+  [ -n "${HELMSMAN_GRUBENV-}" ] || { umount "$BOOT_MNT"; trap - EXIT; }
+}
+
+cmd_check() {
+  url=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --channel) url=${2-}; [ -n "$url" ] || die "--channel needs a URL"; shift 2 ;;
+      *) die "unknown argument: $1" ;;
+    esac
+  done
+  url=$(channel_url "$url")
+  slot_state
+  fetch_channel "$url"
+  echo "CHANNEL=$url"
+  echo "RUNNING=$running"
+  echo "AVAILABLE=$CH_VERSION"
+  echo "PAYLOAD=$CH_PAYLOAD"
+  if [ "$booted" != "$def" ] || [ -n "$try" ]; then state=trial
+  elif [ "$CH_VERSION" = "$running" ]; then state=up-to-date
+  elif is_failed "$CH_VERSION"; then state=failed-before
+  else state=update-available; fi
+  echo "STATE=$state"
+  w=$(cfg_get UPDATE_WINDOW)
+  if [ -z "$w" ]; then echo "WINDOW=any"; elif in_window "$w"; then echo "WINDOW=$w open"; else echo "WINDOW=$w closed"; fi
+}
+
+cmd_auto() {
+  url= now= no_reboot=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --channel) url=${2-}; [ -n "$url" ] || die "--channel needs a URL"; shift 2 ;;
+      --now) now=1; shift ;;
+      --no-reboot) no_reboot=1; shift ;;
+      *) die "unknown argument: $1" ;;
+    esac
+  done
+  url=$(channel_url "$url")
+  mkdir -p "$R/run"
+  exec 8> "$R/run/helmsman-update-auto.lock"
+  flock -n 8 || die "another helmsman-update auto is running"
+  slot_state
+  if [ "$booted" != "$def" ]; then echo "helmsman-update: slot $booted is on trial; helmsman-health decides first"; return; fi
+  if [ -n "$try" ]; then echo "helmsman-update: slot $try is installed and waits for a reboot"; return; fi
+  mkdir -p "$WORK"
+  settle_attempt "$running"
+  fetch_channel "$url"
+  if [ "$CH_VERSION" = "$running" ]; then echo "helmsman-update: up to date ($running)"; return; fi
+  if is_failed "$CH_VERSION"; then
+    echo "helmsman-update: the channel offers $CH_VERSION, whose trial failed here before; staying on $running"; return
+  fi
+  w=$(cfg_get UPDATE_WINDOW)
+  if [ -z "$now" ] && ! in_window "$w"; then
+    echo "helmsman-update: $CH_VERSION is available; waiting for the update window $w (UTC)"; return
+  fi
+  say "the channel offers $CH_VERSION (running $running): installing it"
+  sh "$0" install "$CH_PAYLOAD" --sha256 "$CH_SHA256" --expect-version "$CH_VERSION" --no-reboot \
+    || die "installing $CH_VERSION failed; auto tries again at the next check"
+  echo "$CH_VERSION" > "$WORK/attempt"; sync "$WORK/attempt" 2>/dev/null || true
+  maybe_reboot "$no_reboot" "$CH_VERSION from the channel will be tried on the next boot"
 }
 
 cmd_mark_good() {
@@ -329,6 +460,8 @@ case $cmd in
   health) cmd_health ;;
   keys) cmd_keys ;;
   verify) cmd_verify "$@" ;;
+  check) cmd_check "$@" ;;
+  auto) cmd_auto "$@" ;;
   -h|--help|help) usage ;;
   *) die "unknown command: $cmd" ;;
 esac
