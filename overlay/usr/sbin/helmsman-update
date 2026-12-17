@@ -467,7 +467,8 @@ drop_postponed() {
 # The update-agent service. The first check comes 1-10 minutes after boot (CHECK_DELAY=SECONDS
 # in update.conf fixes it), then one every UPDATE_INTERVAL minutes plus up to 10% at random,
 # so a fleet booted at once does not hit the update server at once. Settings are read again
-# before every check, so helmsman-config set UPDATE_CHANNEL=... needs no reboot here.
+# before every check, so helmsman-config set UPDATE_CHANNEL=... needs no reboot here. While an
+# update is postponed the next check comes after 30 minutes at most.
 rand() { echo $(( $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % ($1 + 1) )); }
 cmd_agent() {
   d=$(conf CHECK_DELAY '')
@@ -480,6 +481,10 @@ cmd_agent() {
       sh "$0" auto || echo "helmsman-update agent: the check failed; trying again in $i min"
     else
       echo "helmsman-update agent: no UPDATE_CHANNEL set; looking again in $i min"
+    fi
+    # A postponed update only waits for pods: do not let a short window pass before the next try.
+    if [ -f "$WORK/postponed" ] && [ "$i" -gt 30 ]; then
+      i=30; echo "helmsman-update agent: an update is postponed; trying again in $i min"
     fi
     [ -z "${HELMSMAN_AGENT_ONCE-}" ] || return 0
     sleep $((i * 60 + $(rand $((i * 6)))))

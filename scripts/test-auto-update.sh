@@ -201,6 +201,8 @@ check "v9 kept" 'upd auto && grep -q "the update to v9 was kept" "$T/out"'
 
 echo 1 > "$T/drain"; signed v10; upd auto
 check "v10 is postponed" '[ "$(chk STATE)|$(st NEXT)" = "postponed|b" ]'
+cfg set UPDATE_INTERVAL=360
+check "the agent tries a postponed update again after 30 minutes, not 360" 'HELMSMAN_AGENT_ONCE=1 timeout 10 sh "$UPD" agent > "$T/out" 2>&1 && grep -q "postponed; trying again in 30 min" "$T/out" && [ "$(chk STATE)" = postponed ]'
 signed v9
 check "the channel goes back to v9: v10 is dropped, not tried and not failed" 'upd auto && grep -q "dropping v10" "$T/out" && grep -q "up to date (v9)" "$T/out" && [ "$(st NEXT)" = a ] && [ ! -e "$WORK/attempt" ] && ! grep -qx v10 "$WORK/failed"'
 signed v10; upd auto; signed v11; echo 0 > "$T/drain"
