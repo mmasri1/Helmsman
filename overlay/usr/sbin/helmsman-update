@@ -2,14 +2,14 @@
 # helmsman-update: A/B updates of the read-only OS, with fallback.
 #
 #   helmsman-update status
-#   helmsman-update install SOURCE [--sha256 HEX] [--sig FILE] [--no-reboot]   # SOURCE: payload file or http(s) URL
+#   helmsman-update install SOURCE [--sha256 HEX] [--sig FILE] [--no-drain] [--no-reboot]   # SOURCE: payload file or http(s) URL
 #   helmsman-update mark-good                 # keep the slot this boot is trying
-#   helmsman-update rollback [--no-reboot]    # boot the other slot from now on
+#   helmsman-update rollback [--no-drain] [--no-reboot]    # boot the other slot from now on
 #   helmsman-update health                    # run at boot: commit a trial once healthy, else reboot back
 #   helmsman-update keys                      # the update keys this OS trusts, and whether signatures are required
 #   helmsman-update verify FILE [--sha256 HEX] [--sig FILE]   # check a payload file as install would, and change nothing
 #   helmsman-update check [--channel URL]     # what the update channel offers, and whether this node would take it
-#   helmsman-update auto [--channel URL] [--now] [--no-reboot]   # install the channel's version if it is another one
+#   helmsman-update auto [--channel URL] [--now] [--no-drain] [--no-reboot]   # install the channel's version if it is another one
 #   helmsman-update agent                     # run by the update-agent service: auto every UPDATE_INTERVAL minutes
 #
 # The disk has two root slots (A = partition 2, B = partition 3) and GRUB on partition 1.
@@ -39,6 +39,14 @@
 # that VERSION). auto only installs inside UPDATE_WINDOW, never during a trial, and never
 # twice the same version that did not stay: a trial that fell back is remembered in
 # /var/lib/helmsman/update/failed, so a broken release does not reboot a node in a loop.
+#
+# Draining: on a node that joined a cluster, the reboot into another slot comes after
+# helmsman-drain has moved the pods away (DRAIN_TIMEOUT in helmsman-config; --no-drain skips
+# it). When pods cannot leave in time, install keeps the new slot for the next reboot and says
+# so, and auto postpones: the node takes pods again, and every check inside the window tries
+# the drain again, unless the channel has moved on to another version by then. rollback is for
+# getting out of trouble, so it reboots even then. The node takes pods again after the reboot,
+# once its slot is the default and the node is ready (helmsman-health).
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -52,6 +60,7 @@ CONF=$R/var/lib/helmsman/update.conf
 LOG=$R/var/log/helmsman-update.log
 KEYS=${HELMSMAN_UPDATE_KEYS:-$R/etc/helmsman/update-keys}
 REBOOT=${HELMSMAN_REBOOT:-reboot}
+DRAIN=${HELMSMAN_DRAIN:-helmsman-drain}
 BOOT_MNT=/run/helmsman/boot
 
 die() { echo "helmsman-update: $*" >&2; exit 1; }
@@ -144,9 +153,16 @@ lock() {
   exec 9> "$R/run/helmsman-update.lock"
   flock -n 9 || die "another helmsman-update is running"
 }
-maybe_reboot() { # no_reboot-flag message
-  if [ -n "$1" ]; then say "$2 (reboot when ready)"; else say "$2; rebooting"; sync; $REBOOT; fi
+boot_close() {
+  [ -z "${HELMSMAN_GRUBENV-}" ] || return 0
+  umount "$BOOT_MNT" 2>/dev/null || true
 }
+drained() { # no_drain-flag: move the pods away; may take DRAIN_TIMEOUT seconds
+  [ -z "$1" ] || return 0
+  boot_close   # not held mounted while pods move
+  $DRAIN drain --until-boot
+}
+do_reboot() { say "$1; rebooting"; sync; $REBOOT; }
 
 cmd_status() {
   booted=$(booted_slot); boot_open ro
@@ -162,13 +178,14 @@ cmd_status() {
 }
 
 cmd_install() {
-  src= want= sig= no_reboot= sig_done= expect=
+  src= want= sig= no_reboot= no_drain= sig_done= expect=
   while [ $# -gt 0 ]; do
     case $1 in
       --sha256) want=${2-}; shift 2 ;;
       --expect-version) expect=${2-}; shift 2 ;;
       --sig) sig=${2-}; [ -n "$sig" ] || die "--sig needs a file"; shift 2 ;;
       --no-reboot) no_reboot=1; shift ;;
+      --no-drain) no_drain=1; shift ;;
       -*) die "unknown argument: $1" ;;
       *) [ -z "$src" ] || die "only one SOURCE"; src=$1; shift ;;
     esac
@@ -235,6 +252,9 @@ cmd_install() {
 
   # 3. Write the inactive slot. GRUB still boots the current slot until try_slot is set,
   #    so a power cut here only leaves a half-written slot that nothing boots.
+  # A version already waiting there for its reboot is withdrawn before it is overwritten.
+  [ -z "$(env_get try_slot)" ] || env_set "try_slot="
+  [ ! -f "$WORK/postponed" ] || rm -f "$WORK/postponed" "$WORK/attempt"
   say "writing $ver to slot $target ($dev)"
   dd if="$file" of="$dev" bs=4M conv=fsync,notrunc status=none || die "write to $dev failed"
   e2fsck -fy "$dev" >/dev/null 2>&1 || [ $? -le 1 ] || die "slot $target fails fsck after writing"
@@ -246,7 +266,10 @@ cmd_install() {
 
   # 4. Boot it once.
   env_set "try_slot=$target"
-  maybe_reboot "$no_reboot" "slot $target ($ver) will be tried on the next boot; slot $booted stays the default until it is marked good"
+  msg="slot $target ($ver) will be tried on the next boot; slot $booted stays the default until it is marked good"
+  [ -z "$no_reboot" ] || { say "$msg (reboot when ready)"; return; }
+  drained "$no_drain" || die "$ver is installed, but the pods could not be moved away: not rebooting. Run helmsman-drain reboot to try again (--force reboots anyway)"
+  do_reboot "$msg"
 }
 
 cmd_keys() {
@@ -360,7 +383,8 @@ cmd_check() {
   echo "RUNNING=$running"
   echo "AVAILABLE=$CH_VERSION"
   echo "PAYLOAD=$CH_PAYLOAD"
-  if [ "$booted" != "$def" ] || [ -n "$try" ]; then state=trial
+  if [ "$booted" = "$def" ] && [ -n "$try" ] && [ -f "$WORK/postponed" ]; then state=postponed
+  elif [ "$booted" != "$def" ] || [ -n "$try" ]; then state=trial
   elif [ "$CH_VERSION" = "$running" ]; then state=up-to-date
   elif is_failed "$CH_VERSION"; then state=failed-before
   else state=update-available; fi
@@ -370,12 +394,13 @@ cmd_check() {
 }
 
 cmd_auto() {
-  url= now= no_reboot=
+  url= now= no_reboot= no_drain=
   while [ $# -gt 0 ]; do
     case $1 in
       --channel) url=${2-}; [ -n "$url" ] || die "--channel needs a URL"; shift 2 ;;
       --now) now=1; shift ;;
       --no-reboot) no_reboot=1; shift ;;
+      --no-drain) no_drain=1; shift ;;
       *) die "unknown argument: $1" ;;
     esac
   done
@@ -385,10 +410,28 @@ cmd_auto() {
   flock -n 8 || die "another helmsman-update auto is running"
   slot_state
   if [ "$booted" != "$def" ]; then echo "helmsman-update: slot $booted is on trial; helmsman-health decides first"; return; fi
-  if [ -n "$try" ]; then echo "helmsman-update: slot $try is installed and waits for a reboot"; return; fi
   mkdir -p "$WORK"
-  settle_attempt "$running"
-  fetch_channel "$url"
+  if [ -n "$try" ] && [ ! -f "$WORK/postponed" ]; then
+    echo "helmsman-update: slot $try is installed and waits for a reboot"; return
+  fi
+  if [ -n "$try" ]; then
+    # Installed by auto, but the pods could not be moved away for the reboot.
+    p=$(cat "$WORK/postponed")
+    fetch_channel "$url"
+    if [ "$CH_VERSION" = "$p" ]; then
+      w=$(cfg_get UPDATE_WINDOW)
+      if [ -z "$now" ] && ! in_window "$w"; then
+        echo "helmsman-update: $p is installed; waiting for the update window $w (UTC) to reboot into it"; return
+      fi
+      auto_reboot "$p"; return
+    fi
+    say "the channel moved from $p to $CH_VERSION before $p was tried: dropping $p"
+    drop_postponed
+  else
+    rm -f "$WORK/postponed"   # rebooted since, by hand
+    settle_attempt "$running"
+    fetch_channel "$url"
+  fi
   if [ "$CH_VERSION" = "$running" ]; then echo "helmsman-update: up to date ($running)"; return; fi
   if is_failed "$CH_VERSION"; then
     echo "helmsman-update: the channel offers $CH_VERSION, whose trial failed here before; staying on $running"; return
@@ -401,7 +444,24 @@ cmd_auto() {
   sh "$0" install "$CH_PAYLOAD" --sha256 "$CH_SHA256" --expect-version "$CH_VERSION" --no-reboot \
     || die "installing $CH_VERSION failed; auto tries again at the next check"
   echo "$CH_VERSION" > "$WORK/attempt"; sync "$WORK/attempt" 2>/dev/null || true
-  maybe_reboot "$no_reboot" "$CH_VERSION from the channel will be tried on the next boot"
+  auto_reboot "$CH_VERSION"
+}
+# Reboot into the version auto installed, or postpone it when the pods cannot be moved away.
+auto_reboot() { # version; uses no_reboot and no_drain
+  msg="$1 from the channel will be tried on the next boot"
+  [ -z "$no_reboot" ] || { say "$msg (reboot when ready)"; return; }
+  if ! drained "$no_drain"; then
+    echo "$1" > "$WORK/postponed"; sync "$WORK/postponed" 2>/dev/null || true
+    say "$1 is installed, but the pods could not be moved away: reboot postponed to a later check"
+    return
+  fi
+  rm -f "$WORK/postponed"
+  do_reboot "$msg"
+}
+# Forget an installed version that was never booted: it did not fail, so it may be offered again.
+drop_postponed() {
+  ( lock; boot_open rw; env_set "try_slot=" ) || die "cannot withdraw the installed version"
+  rm -f "$WORK/postponed" "$WORK/attempt"
 }
 
 # The update-agent service. The first check comes 1-10 minutes after boot (CHECK_DELAY=SECONDS
@@ -437,15 +497,20 @@ cmd_mark_good() {
 }
 
 cmd_rollback() {
-  no_reboot=
-  case ${1-} in --no-reboot) no_reboot=1 ;; '') ;; *) die "unknown argument: $1" ;; esac
+  no_reboot= no_drain=
+  for a in "$@"; do
+    case $a in --no-reboot) no_reboot=1 ;; --no-drain) no_drain=1 ;; *) die "unknown argument: $a" ;; esac
+  done
   lock
   booted=$(booted_slot); boot_open rw
   target=$(other "$booted"); dev=$(slot_dev "$target")
   ver=$(version_of "$dev")
   [ "$ver" != empty ] || die "slot $target ($dev) holds no Helmsman OS to roll back to"
   env_set "slot=$target" "try_slot="
-  maybe_reboot "$no_reboot" "rolled back: slot $target ($ver) is the default now"
+  msg="rolled back: slot $target ($ver) is the default now"
+  [ -z "$no_reboot" ] || { say "$msg (reboot when ready)"; return; }
+  drained "$no_drain" || say "the pods could not be moved away; rolling back anyway"
+  do_reboot "$msg"
 }
 
 conf() { # KEY default: KEY=VALUE from update.conf, never sourced

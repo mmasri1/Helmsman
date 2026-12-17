@@ -34,7 +34,8 @@ boot() { # pretend the boot loader started slot $1
   [ -z "$try" ] || grub-editenv "$T/grubenv" set try_slot=   # what grub.cfg does
 }
 export HELMSMAN_ROOT=$T/root HELMSMAN_CMDLINE=$T/cmdline HELMSMAN_GRUBENV=$T/grubenv \
-       HELMSMAN_SLOT_A=$T/slot-a.img HELMSMAN_SLOT_B=$T/slot-b.img HELMSMAN_REBOOT="touch $T/rebooted"
+       HELMSMAN_SLOT_A=$T/slot-a.img HELMSMAN_SLOT_B=$T/slot-b.img HELMSMAN_REBOOT="touch $T/rebooted" \
+       HELMSMAN_DRAIN="${HELMSMAN_DRAIN:-sh $PWD/overlay/usr/sbin/helmsman-drain}"
 upd() { sh "$UPD" "$@" >"$T/out" 2>&1; }
 st()  { sh "$UPD" status 2>/dev/null | sed -n "s/^$1=//p"; }
 expect_fail() { # label pattern args...

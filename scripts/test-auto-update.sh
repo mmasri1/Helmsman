@@ -36,6 +36,7 @@ boot() { # pretend the boot loader started slot $1
 }
 export HELMSMAN_ROOT=$T/root HELMSMAN_CMDLINE=$T/cmdline HELMSMAN_GRUBENV=$T/grubenv \
        HELMSMAN_SLOT_A=$T/slot-a.img HELMSMAN_SLOT_B=$T/slot-b.img HELMSMAN_REBOOT="touch $T/rebooted" \
+       HELMSMAN_DRAIN="${HELMSMAN_DRAIN:-sh $PWD/overlay/usr/sbin/helmsman-drain}" \
        HELMSMAN_CONFIG="sh $CFG" HELMSMAN_UPDATE_KEYS=$T/keys
 mkdir -p "$T/keys"
 upd() { sh "$UPD" "$@" >"$T/out" 2>&1; }
@@ -177,6 +178,43 @@ rm -f "$T/rebooted"; rm -rf "$T/www"/*
 check "agent leaves the installed slot alone until the reboot" 'HELMSMAN_AGENT_ONCE=1 timeout 10 sh "$UPD" agent > "$T/out" 2>&1 && grep -q "waits for a reboot" "$T/out" && [ ! -e "$T/rebooted" ]'
 boot b; upd mark-good
 check "agent reports a failed check and the interval" 'HELMSMAN_AGENT_ONCE=1 timeout 10 sh "$UPD" agent > "$T/out" 2>&1 && grep -q "cannot fetch the update channel" "$T/out" && grep -q "the check failed; trying again in 30 min" "$T/out"'
+
+# Draining before the reboot, with a stand-in for helmsman-drain that does what $T/drain says
+# (the real one has its own test, test-drain.sh).
+printf '#!/bin/sh\necho "$*" >> %s/drained\nexit "$(cat %s/drain)"\n' "$T" "$T" > "$T/drain.sh"
+export HELMSMAN_DRAIN="sh $T/drain.sh"
+drains() { cat "$T/drained" 2>/dev/null | wc -l; }
+signed() { publish "$1.ext4" "$1"; $SIGN sign "$T/release.key" "$WWW/$1.ext4" >/dev/null; }
+upd auto --channel "$CH" || true   # settle v8
+rm -f "$T/drained" "$T/rebooted"; echo 1 > "$T/drain"; signed v9
+check "pods cannot move away: v9 is installed, the reboot is postponed" 'upd auto --now && grep -q "v9 is installed, but the pods could not be moved away: reboot postponed" "$T/out" && [ "$(slotver A)|$(st NEXT)|$(drains)" = "v9|a|1" ] && [ ! -e "$T/rebooted" ]'
+check "the drain is one that ends with the reboot" '[ "$(cat "$T/drained")" = "drain --until-boot" ]'
+check "check says postponed" '[ "$(chk STATE)" = postponed ]'
+cfg set UPDATE_WINDOW=02:00-05:00
+check "outside the window a postponed update is not drained for again" 'HELMSMAN_NOW=12:00 upd auto && grep -q "v9 is installed; waiting for the update window" "$T/out" && [ "$(drains)" = 1 ]'
+check "inside the window it tries again, without a new download" 'HELMSMAN_NOW=03:00 upd auto && [ "$(drains)" = 2 ] && ! grep -q downloading "$T/out" && [ ! -e "$T/rebooted" ]'
+echo 0 > "$T/drain"
+check "once the pods can leave, it reboots" 'HELMSMAN_NOW=03:00 upd auto && [ "$(drains)" = 3 ] && [ -e "$T/rebooted" ] && [ ! -e "$WORK/postponed" ] && [ "$(cat "$WORK/attempt")" = v9 ]'
+cfg unset UPDATE_WINDOW
+boot a; upd mark-good; rm -f "$T/rebooted"
+check "v9 kept" 'upd auto && grep -q "the update to v9 was kept" "$T/out"'
+
+echo 1 > "$T/drain"; signed v10; upd auto
+check "v10 is postponed" '[ "$(chk STATE)|$(st NEXT)" = "postponed|b" ]'
+signed v9
+check "the channel goes back to v9: v10 is dropped, not tried and not failed" 'upd auto && grep -q "dropping v10" "$T/out" && grep -q "up to date (v9)" "$T/out" && [ "$(st NEXT)" = a ] && [ ! -e "$WORK/attempt" ] && ! grep -qx v10 "$WORK/failed"'
+signed v10; upd auto; signed v11; echo 0 > "$T/drain"
+check "the channel moves on to v11: it replaces the postponed v10" 'upd auto && grep -q "dropping v10" "$T/out" && [ "$(slotver B)|$(st NEXT)|$(cat "$WORK/attempt")" = "v11|b|v11" ] && [ -e "$T/rebooted" ]'
+boot b; upd mark-good; upd auto; rm -f "$T/rebooted"
+
+echo 1 > "$T/drain"; signed v12; upd auto
+check "install by hand replaces a postponed version" 'upd install "$WWW/v10.ext4" --no-reboot && [ "$(slotver A)|$(st NEXT)" = "v10|a" ] && [ ! -e "$WORK/postponed" ] && [ ! -e "$WORK/attempt" ]'
+expect_fail "install by hand does not reboot when the pods cannot leave" "v10 is installed, but the pods could not be moved away: not rebooting" install "$WWW/v10.ext4"
+check "but keeps the new slot for the next reboot" '[ ! -e "$T/rebooted" ] && [ "$(st NEXT)" = a ]'
+n=$(drains)
+check "install --no-drain reboots without asking" 'upd install "$WWW/v10.ext4" --no-drain && [ "$(drains)" = "$n" ] && [ -e "$T/rebooted" ]'; rm -f "$T/rebooted"
+check "--no-reboot does not drain" 'upd install "$WWW/v10.ext4" --no-reboot && [ "$(drains)" = "$n" ]'
+check "rollback drains, and reboots even if that fails" 'upd rollback && grep -q "rolling back anyway" "$T/out" && [ "$(drains)" -gt "$n" ] && [ -e "$T/rebooted" ]'
 
 echo "$pass passed, $failed failed"
 [ "$failed" -eq 0 ] && echo PASS
