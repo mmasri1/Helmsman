@@ -1,0 +1,257 @@
+#!/bin/sh
+# helmsman-drain: move this node's pods to other nodes before it goes down.
+#
+#   helmsman-drain status                        # is the node joined, schedulable, ready, and what a drain would evict
+#   helmsman-drain drain [--timeout S]           # cordon, then evict the pods; stays cordoned until uncordon
+#   helmsman-drain reboot [--timeout S] [--force]   # drain, reboot, and take pods again once the node is ready
+#   helmsman-drain cordon | uncordon             # stop or start taking new pods
+#   helmsman-drain resume                        # run at boot: undo the cordon of a drain that ended in a reboot
+#
+# It talks to the API server as the node itself, with the kubelet's client certificate: the
+# Node authorizer lets a node cordon itself and evict the pods bound to it, and nothing on
+# other nodes. No extra credentials are needed. A node that is not joined has nothing to drain.
+#
+# Pods go through the eviction API, so PodDisruptionBudgets are honoured: an eviction that a
+# budget refuses is tried again until the timeout (DRAIN_TIMEOUT in machine.conf, default 300
+# seconds). emptyDir volumes go with their pod, as in any move to another node.
+# These pods are left alone and come back with the node: static pods, DaemonSet pods, and pods
+# without a controller, which nothing would create again elsewhere.
+#
+# `reboot` and updates (helmsman-update) drain with --until-boot: the cordon is noted in
+# /var/lib/helmsman/drain.cordoned, and undone by `resume` after the reboot, or right away if
+# the drain does not finish. A node that someone had already cordoned stays cordoned.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# Test hooks: HELMSMAN_ROOT prefixes state paths; the others stand in for what they name.
+R=${HELMSMAN_ROOT-}
+KUBECONFIG=$R/var/lib/kubelet/kubeconfig
+CA=$R/var/lib/helmsman/pki/ca.crt
+MARK=$R/var/lib/helmsman/drain.cordoned
+REBOOT=${HELMSMAN_REBOOT:-reboot}
+BOOT_ID=${HELMSMAN_BOOT_ID:-/proc/sys/kernel/random/boot_id}
+INTERVAL=${HELMSMAN_DRAIN_INTERVAL:-5}
+
+die() { echo "helmsman-drain: $*" >&2; exit 1; }
+say() { echo "helmsman-drain: $*"; }
+usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+# The kubelet writes its kubeconfig when the cluster has signed its certificate.
+kc() { sed -n "s/^ *$1: *//p" "$KUBECONFIG" 2>/dev/null | head -1 | tr -d "\"'"; }
+joined() { [ -s "$KUBECONFIG" ]; }
+connect() { # set SERVER, CERT, KEY and NODE
+  SERVER=$(kc server) CERT=$(kc client-certificate) KEY=$(kc client-key)
+  SERVER=${SERVER%/}
+  [ -n "$SERVER" ] && [ -r "$CERT" ] && [ -r "$KEY" ] || die "cannot read the API server or the client certificate from $KUBECONFIG"
+  # The certificate says which node this is, whatever the settings say now.
+  NODE=$(openssl x509 -noout -subject -nameopt multiline -in "$CERT" 2>/dev/null | sed -n 's/^ *commonName *= system:node://p')
+  [ -n "$NODE" ] || die "$CERT is not a node's client certificate"
+  umask 077
+  T=$(mktemp -d)
+  trap 'rm -rf "$T"' EXIT
+}
+
+# api METHOD PATH [CONTENT-TYPE BODY]: the answer goes to $T/out and its HTTP status to CODE
+# (000 when there was no answer).
+api() {
+  m=$1 p=$2; shift 2
+  [ $# -eq 0 ] || set -- -H "Content-Type: $1" --data-binary "$2"
+  CODE=$(curl -sS --connect-timeout 10 --max-time 30 --cacert "$CA" --cert "$CERT" --key "$KEY" -X "$m" \
+    -H 'Accept: application/json' -o "$T/out" -w '%{http_code}' "$@" "$SERVER$p" 2>"$T/err") || CODE=000
+}
+why() { # what went wrong with the last call
+  if [ "$CODE" = 000 ]; then sed -n 's/^curl: *//p' "$T/err" | head -1
+  else echo "HTTP $CODE: $(jq -r '.message // "no message"' "$T/out" 2>/dev/null || echo 'not a Kubernetes answer')"; fi
+}
+get_node() { api GET "/api/v1/nodes/$NODE"; [ "$CODE" = 200 ]; }
+cordoned() { [ "$(jq -r '.spec.unschedulable // false' "$T/out")" = true ]; }   # after get_node
+set_unschedulable() { # true|null
+  api PATCH "/api/v1/nodes/$NODE" application/merge-patch+json "{\"spec\":{\"unschedulable\":$1}}"
+  [ "$CODE" = 200 ]
+}
+
+# "CLASS NAMESPACE NAME UID STATE" for each pod on this node.
+list_pods() {
+  api GET "/api/v1/pods?fieldSelector=spec.nodeName%3D$NODE"
+  [ "$CODE" = 200 ] || return 1
+  jq -r '.items[] | . as $p
+    | ([.metadata.ownerReferences[]? | select(.controller == true) | .kind] | first) as $owner
+    | (if .metadata.annotations["kubernetes.io/config.mirror"] then "static"
+       elif .status.phase == "Succeeded" or .status.phase == "Failed" then "finished"
+       elif $owner == "DaemonSet" then "daemonset"
+       elif $owner == null then "bare"
+       else "evict" end) as $class
+    | [$class, .metadata.namespace, .metadata.name, .metadata.uid,
+       (if .metadata.deletionTimestamp then "terminating" else "running" end)] | join(" ")' "$T/out" > "$T/pods"
+}
+class() { awk -v c="$1" '$1 == c { print $2 "/" $3 }' "$T/pods"; }
+count() { class "$1" | wc -l; }
+
+# Cordon the node, with the marker that makes `resume` undo it if UNTIL_BOOT is set.
+cordon() {
+  get_node || die "cannot read node $NODE from $SERVER: $(why)"
+  if cordoned; then
+    if [ -z "$UNTIL_BOOT" ]; then rm -f "$MARK"
+    elif [ ! -f "$MARK" ]; then say "node $NODE was already cordoned; it stays cordoned after the reboot"; fi
+    return 0
+  fi
+  if [ -n "$UNTIL_BOOT" ]; then   # first, so that a power cut cannot leave the node cordoned for good
+    mkdir -p "${MARK%/*}"; echo "$NODE" > "$MARK"; sync "$MARK" 2>/dev/null || true
+  else
+    rm -f "$MARK"
+  fi
+  set_unschedulable true || {
+    e=$(why)
+    [ "$CODE" = 000 ] || rm -f "$MARK"   # no answer: it may have worked, so leave it to resume
+    die "cannot cordon node $NODE: $e"
+  }
+  say "node $NODE cordoned"
+}
+# Undo our own cordon, if this is the one that made it. The marker stays if that fails.
+release() {
+  [ -n "$UNTIL_BOOT" ] && [ -f "$MARK" ] || return 0
+  if set_unschedulable null; then
+    rm -f "$MARK"; say "node $NODE takes pods again"
+  else
+    say "cannot uncordon node $NODE now ($(why)); the next boot does, or helmsman-drain uncordon"
+  fi
+}
+
+evict() { # NAMESPACE NAME UID
+  api POST "/api/v1/namespaces/$1/pods/$2/eviction" application/json \
+    "{\"apiVersion\":\"policy/v1\",\"kind\":\"Eviction\",\"metadata\":{\"name\":\"$2\",\"namespace\":\"$1\"},\"deleteOptions\":{\"preconditions\":{\"uid\":\"$3\"}}}"
+  case $CODE in
+    200|201) say "evicting $1/$2" ;;
+    404|409) ;;   # already gone, or replaced by a new pod of that name: the next list shows it
+    *)
+      # Say why once per pod and reason, not at every try.
+      w="$1/$2: $(why)"
+      grep -qxF "$w" "$T/said" 2>/dev/null || { echo "$w" >> "$T/said"; say "cannot evict $w; trying again"; } ;;
+  esac
+}
+
+# Cordon and evict. Returns 1, with the cordon released if it was --until-boot, when pods remain.
+drain() { # SECONDS
+  trap 'release; exit 1' INT TERM HUP
+  cordon
+  end=$(( $(date +%s) + $1 )) told=
+  while :; do
+    if list_pods; then
+      if [ -z "$told" ]; then
+        told=1
+        [ "$(count bare)" = 0 ] || say "left on the node, no controller would create them elsewhere: $(class bare | tr '\n' ' ')"
+      fi
+      [ "$(count evict)" -gt 0 ] || { say "node $NODE is drained"; trap - INT TERM HUP; return 0; }
+      while read -r c ns name uid state; do
+        [ "$c" = evict ] && [ "$state" = running ] || continue
+        evict "$ns" "$name" "$uid"
+      done < "$T/pods"
+      left="still here: $(class evict | tr '\n' ' ')"
+    else
+      left="cannot list the pods: $(why)"
+    fi
+    [ "$(date +%s)" -lt "$end" ] || break
+    sleep "$INTERVAL"
+  done
+  echo "helmsman-drain: node $NODE is not drained after ${1}s; $left" >&2
+  release
+  trap - INT TERM HUP
+  return 1
+}
+
+UNTIL_BOOT= TIMEOUT= FORCE=
+options() {
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --timeout)
+        TIMEOUT=${2-}
+        { echo "$TIMEOUT" | grep -Eq '^[1-9][0-9]{0,4}$'; } || die "--timeout must be a number of seconds"
+        shift 2 ;;
+      --until-boot) UNTIL_BOOT=1; shift ;;
+      --force) FORCE=1; shift ;;
+      *) die "unknown argument: $1" ;;
+    esac
+  done
+}
+run_drain() {
+  joined || { say "this node is not joined to a cluster; nothing to drain"; return 0; }
+  if [ -z "$TIMEOUT" ]; then
+    TIMEOUT=$(${HELMSMAN_CONFIG:-helmsman-config} get DRAIN_TIMEOUT 2>/dev/null || true)
+    TIMEOUT=${TIMEOUT:-300}
+    if [ "$TIMEOUT" = 0 ]; then
+      [ -z "$UNTIL_BOOT" ] || { say "DRAIN_TIMEOUT=0: not draining"; return 0; }
+      TIMEOUT=300   # asked for by hand
+    fi
+  fi
+  connect
+  drain "$TIMEOUT"
+}
+
+cmd_status() {
+  joined || { echo "JOINED=no"; return; }
+  connect
+  echo "JOINED=yes"
+  echo "NODE=$NODE"
+  get_node || die "cannot read node $NODE from $SERVER: $(why)"
+  if cordoned; then echo "SCHEDULABLE=no"; else echo "SCHEDULABLE=yes"; fi
+  echo "READY=$(jq -r '[.status.conditions[]? | select(.type == "Ready") | .status] | first // "Unknown"' "$T/out")"
+  if [ -f "$MARK" ]; then echo "UNCORDON_AT_BOOT=yes"; else echo "UNCORDON_AT_BOOT=no"; fi
+  list_pods || die "cannot list the pods on $NODE: $(why)"
+  echo "WOULD_EVICT=$(count evict)"
+  class evict | sed 's/^/  /'
+  echo "WOULD_STAY=$(( $(count static) + $(count daemonset) + $(count bare) ))"
+}
+
+# The node is ready in this boot, not in the status left from before the reboot.
+ready_now() { # after get_node
+  jq -e --arg boot "$(cat "$BOOT_ID")" '.status.nodeInfo.bootID == $boot
+    and any(.status.conditions[]?; .type == "Ready" and .status == "True")' "$T/out" >/dev/null
+}
+cmd_resume() {
+  [ -f "$MARK" ] || return 0
+  joined || { say "no longer joined to a cluster; nothing to uncordon"; rm -f "$MARK"; return 0; }
+  connect
+  say "node $NODE was cordoned for a reboot; waiting for it to be ready"
+  said=
+  while [ -f "$MARK" ]; do
+    # A failed trial boot (helmsman-update health) is on its way down again: stay cordoned.
+    [ ! -e "$R/run/helmsman-shutdown" ] || return 0
+    if ! get_node; then w="cannot read node $NODE: $(why)"
+    elif ! cordoned; then say "node $NODE is already uncordoned"; rm -f "$MARK"; return 0
+    elif ! ready_now; then w="node $NODE is not ready yet"
+    elif set_unschedulable null; then rm -f "$MARK"; say "node $NODE is ready and takes pods again"; return 0
+    else w="cannot uncordon node $NODE: $(why)"; fi
+    [ "$w" = "$said" ] || { said=$w; say "$w"; }
+    sleep "$INTERVAL"
+  done
+}
+
+[ $# -gt 0 ] || usage
+cmd=$1; shift
+case $cmd in
+  status) [ $# -eq 0 ] || usage; cmd_status ;;
+  cordon)
+    [ $# -eq 0 ] || usage
+    joined || die "this node is not joined to a cluster"
+    connect; cordon ;;
+  uncordon)
+    [ $# -eq 0 ] || usage
+    joined || die "this node is not joined to a cluster"
+    connect
+    set_unschedulable null || die "cannot uncordon node $NODE: $(why)"
+    rm -f "$MARK"; say "node $NODE takes pods again" ;;
+  drain)
+    options "$@"; [ -z "$FORCE" ] || die "unknown argument: --force"
+    run_drain ;;
+  reboot)
+    UNTIL_BOOT=1; options "$@"
+    # In a subshell, so that --force also covers an API server that does not answer.
+    if ! (run_drain); then
+      [ -n "$FORCE" ] || die "not rebooting (--force reboots anyway)"
+      say "rebooting anyway (--force)"
+    fi
+    sync; $REBOOT ;;
+  resume) [ $# -eq 0 ] || usage; cmd_resume ;;
+  -h|--help|help) usage ;;
+  *) die "unknown command: $cmd" ;;
+esac

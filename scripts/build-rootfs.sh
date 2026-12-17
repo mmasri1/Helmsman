@@ -36,6 +36,8 @@ sudo chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no
 sudo chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends chrony
 # Milestone 8: SSH with keys only (the ssh s6 service); dropbear-bin has no init scripts or keys.
 sudo chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends dropbear-bin
+# jq reads the API server's answers for helmsman-drain.
+sudo chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends jq
 sudo mkdir -p "$ROOTFS/etc/apt/keyrings"
 curl -fsSL "https://pkgs.k8s.io/core:/stable:/$K8S_MINOR/deb/Release.key" | sudo tee "$ROOTFS/etc/apt/keyrings/kubernetes-apt-keyring.asc" >/dev/null
 echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.asc] https://pkgs.k8s.io/core:/stable:/$K8S_MINOR/deb/ /" \
