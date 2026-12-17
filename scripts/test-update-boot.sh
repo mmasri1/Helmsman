@@ -84,7 +84,10 @@ wait_for 'root@helmsman' "first boot reaches a shell prompt"
 probe P1
 wait_for "P1_BOOTED=a_DEFAULT=a_TRIAL=no_NEXT=a_SLOT_A=$V1 /dev/vda2_SLOT_B=empty /dev/vda3_VER=${V1}_ROOT=/dev/vda2_" "slot A runs $V1, slot B is empty"
 # A shorter health timeout for the broken update (data partition, so it applies to both slots).
-echo "mkdir -p /var/lib/helmsman; echo HEALTH_TIMEOUT=150 > /var/lib/helmsman/update.conf; echo keep-$$ > /var/lib/update-test-token; sync" >&3
+echo "mkdir -p /var/lib/helmsman; printf 'HEALTH_TIMEOUT=150\nCHECK_DELAY=0\n' > /var/lib/helmsman/update.conf; echo keep-$$ > /var/lib/update-test-token; sync" >&3
+# The update agent now sleeps for hours between checks: that must not hold up the reboots below.
+echo 's6-svc -r /run/service/update-agent; sleep 5; p=$(s6-svstat -o pid /run/service/update-agent); echo AG_$(awk -v p=$p "{print (\$5 == p)}" /proc/$p/stat)_$(helmsman-logs update-agent | grep -c "looking again in 360 min")_' >&3
+wait_for 'AG_1_1_' "the update agent sleeps until its next check, in its own process group"
 echo "helmsman-update install http://10.0.2.2:$PORT/v2.ext4" >&3
 wait_for 'payload sha256 verified' "payload downloaded and its .sha256 verified"
 wait_for "slot b ($V2) will be tried on the next boot" "v2 written to slot B, trial boot set"

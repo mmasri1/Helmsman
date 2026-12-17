@@ -470,15 +470,21 @@ drop_postponed() {
 # before every check, so helmsman-config set UPDATE_CHANNEL=... needs no reboot here. While an
 # update is postponed the next check comes after 30 minutes at most.
 rand() { echo $(( $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % ($1 + 1) )); }
+# s6 stops only this process, and then waits until nobody holds its log pipe any more: a child
+# left behind (hours of sleep, a download, a drain) would hold up the shutdown. So children run
+# in the background, where a TERM is seen at once, and go down with the agent: s6 gives every
+# service its own process group.
+agent_run() { "$@" & wait $!; }
 cmd_agent() {
+  trap 'trap "" TERM; kill -TERM 0; exit 0' TERM
   d=$(conf CHECK_DELAY '')
   [ -n "$d" ] || d=$((60 + $(rand 540)))
   echo "helmsman-update agent: first check in ${d}s"
-  sleep "$d"
+  agent_run sleep "$d"
   while :; do
     i=$(cfg_get UPDATE_INTERVAL); i=${i:-360}
     if [ -n "$(cfg_get UPDATE_CHANNEL)" ]; then
-      sh "$0" auto || echo "helmsman-update agent: the check failed; trying again in $i min"
+      agent_run sh "$0" auto || echo "helmsman-update agent: the check failed; trying again in $i min"
     else
       echo "helmsman-update agent: no UPDATE_CHANNEL set; looking again in $i min"
     fi
@@ -487,7 +493,7 @@ cmd_agent() {
       i=30; echo "helmsman-update agent: an update is postponed; trying again in $i min"
     fi
     [ -z "${HELMSMAN_AGENT_ONCE-}" ] || return 0
-    sleep $((i * 60 + $(rand $((i * 6)))))
+    agent_run sleep $((i * 60 + $(rand $((i * 6)))))
   done
 }
 
@@ -536,6 +542,8 @@ cmd_health() {
   say "trial boot of slot $booted: waiting up to ${timeout}s for containerd and the kubelet"
   start=$(date +%s)
   while [ $(( $(date +%s) - start )) -lt "$timeout" ]; do
+    # Shut down by hand meanwhile: do not hold it up. Not marked good, so the old slot boots next.
+    [ ! -e "$R/run/helmsman-shutdown" ] || return 1
     if healthy; then cmd_mark_good; return; fi
     sleep "$interval"
   done

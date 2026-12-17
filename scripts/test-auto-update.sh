@@ -179,6 +179,24 @@ check "agent leaves the installed slot alone until the reboot" 'HELMSMAN_AGENT_O
 boot b; upd mark-good
 check "agent reports a failed check and the interval" 'HELMSMAN_AGENT_ONCE=1 timeout 10 sh "$UPD" agent > "$T/out" 2>&1 && grep -q "cannot fetch the update channel" "$T/out" && grep -q "the check failed; trying again in 30 min" "$T/out"'
 
+# Shutdown: s6 stops only the agent's own process, then waits for its log pipe to close. A
+# child that outlives the agent (its long sleep, a download) would hold up every reboot.
+stops() { # seconds until the pipe closes after a TERM to the agent, at most 10
+  rm -f "$T/pipe"; mkfifo "$T/pipe"
+  setsid sh "$UPD" agent > "$T/pipe" 2>&1 & local p=$! t
+  ( timeout 20 cat "$T/pipe" > "$T/out"; touch "$T/eof" ) &
+  for _ in $(seq 100); do grep -q "$1" "$T/out" 2>/dev/null && break; sleep 0.1; done
+  sleep 0.5; kill -TERM $p
+  for t in $(seq 0 100); do [ -e "$T/eof" ] && break; sleep 0.1; done
+  pkill -g $p 2>/dev/null; rm -f "$T/eof"
+  [ "$t" -lt 50 ]
+}
+: > "$T/out"
+check "the agent stops at once while it waits for the next check" 'stops "trying again in 30 min"'
+printf 'CHECK_DELAY=600\n' > "$T/root/var/lib/helmsman/update.conf"; : > "$T/out"
+check "and while it waits for the first one" 'stops "first check in 600s"'
+printf 'CHECK_DELAY=0\n' > "$T/root/var/lib/helmsman/update.conf"
+
 # Draining before the reboot, with a stand-in for helmsman-drain that does what $T/drain says
 # (the real one has its own test, test-drain.sh).
 printf '#!/bin/sh\necho "$*" >> %s/drained\nexit "$(cat %s/drain)"\n' "$T" "$T" > "$T/drain.sh"
