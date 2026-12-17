@@ -8,6 +8,7 @@ A tiny, read-only Debian-based OS whose only job is to run Kubernetes pods.
 - Read-only root; all state lives on a data partition at `/var`
 - A/B updates that roll back by themselves if the node does not come up healthy
 - Signed updates: a node only installs an OS image signed by a key it was built with
+- Automatic updates: nodes follow an update channel and update themselves in a maintenance window
 - One image for every machine: per-machine settings are kept on `/var`
 - Rotated service logs, key-only SSH, and a watchdog that resets a hung node
 
@@ -50,12 +51,24 @@ helmsman-update verify payload.ext4  # check a payload without installing it
 
 To change the key, ship an update that is signed with the old key and built with the new one (`UPDATE_KEYS` also takes a directory of `.pub` files). `scripts/sign-update.sh sign KEY PAYLOAD --append` adds a second signature, for when some nodes trust the old key and some the new.
 
+## Automatic updates
+Every image build also writes `build/latest`, a small channel file naming its version, payload and checksum. Copy the payload (with its `.sha256` and `.sig`) to the update server first, then `latest`. Point nodes at it:
+```sh
+helmsman-config set UPDATE_CHANNEL=https://updates.example/stable/latest UPDATE_WINDOW=02:00-05:00
+helmsman-update check                # what the channel offers and whether this node would take it
+helmsman-update auto --now           # install it now, without waiting for the window
+```
+The `update-agent` service checks the channel a few minutes after boot and then every `UPDATE_INTERVAL` minutes (default 360). When the channel names a version that is not running, it installs it inside `UPDATE_WINDOW` (UTC, default any time) and reboots into it. The usual checks still apply: checksum, signature, health gate and fallback.
+
+A version whose trial fell back is remembered and not installed again, so a broken release does not reboot nodes in a loop: publish a fixed version instead. Nodes run whatever the channel names, so pointing `latest` at an older build rolls them back. The agent's log is `helmsman-logs update-agent`.
+
+## Machine settings
 Configure the machine (applies on the next boot):
 ```sh
 helmsman-config set HOSTNAME=edge-7 ADDRESS=192.168.1.20/24 GATEWAY=192.168.1.1 DNS=192.168.1.1
 helmsman-config show
 ```
-Other keys: `INTERFACE`, `NTP`, `NODE_LABELS`, `NODE_TAINTS`, `LOG_MAX_MB`, `SSH_PORT`, `WATCHDOG_TIMEOUT`. Without `ADDRESS` the node uses DHCP.
+Other keys: `INTERFACE`, `NTP`, `NODE_LABELS`, `NODE_TAINTS`, `LOG_MAX_MB`, `SSH_PORT`, `WATCHDOG_TIMEOUT`, `UPDATE_CHANNEL`, `UPDATE_INTERVAL`, `UPDATE_WINDOW` (the update settings take effect at the next check, without a reboot). Without `ADDRESS` the node uses DHCP.
 
 Enable SSH by adding a key (nothing listens until you do):
 ```sh
