@@ -9,6 +9,7 @@ A tiny, read-only Debian-based OS whose only job is to run Kubernetes pods.
 - A/B updates that roll back by themselves if the node does not come up healthy
 - Signed updates: a node only installs an OS image signed by a key it was built with
 - Automatic updates: nodes follow an update channel and update themselves in a maintenance window
+- Drain before reboot: pods move to other nodes before an update restarts theirs, within their PodDisruptionBudgets
 - One image for every machine: per-machine settings are kept on `/var`
 - Rotated service logs, key-only SSH, and a watchdog that resets a hung node
 
@@ -20,13 +21,15 @@ scripts/make-image.sh     # build/helmsman.img and the update payload build/helm
 scripts/run-qemu.sh       # boot it on the serial console (root, no password)
 ```
 
-Tests are the `scripts/test-*.sh` scripts. The `*-boot.sh` ones boot QEMU and take several minutes.
+Tests are the `scripts/test-*.sh` scripts. The `*-boot.sh` ones boot QEMU and take several minutes. The `test-drain*.sh` ones run a real Kubernetes control plane on the build host, downloaded on first use.
 
 ## On a node
 Join a kubeadm cluster (values come from `kubeadm token create --print-join-command`):
 ```sh
 helmsman-join --server https://10.0.0.1:6443 --token <token> --ca-cert-hash sha256:<hex>
 ```
+
+Then install your cluster's network add-on as usual; what it puts in `/opt/cni/bin` and `/etc/cni/net.d` is kept on `/var`.
 
 Update to a new OS image (a `.sha256` file is expected next to the payload):
 ```sh
@@ -62,13 +65,29 @@ The `update-agent` service checks the channel a few minutes after boot and then 
 
 A version whose trial fell back is remembered and not installed again, so a broken release does not reboot nodes in a loop: publish a fixed version instead. Nodes run whatever the channel names, so pointing `latest` at an older build rolls them back. The agent's log is `helmsman-logs update-agent`.
 
+## Draining
+On a node that joined a cluster, `install`, `auto` and `rollback` first cordon the node and evict its pods. The node takes pods again after the reboot, once the new OS is kept (or the old one is back) and the node is ready.
+```sh
+helmsman-drain status                # is the node ready and schedulable, and what a drain would evict
+helmsman-drain reboot                # the same for a reboot by hand
+helmsman-drain drain                 # for maintenance: stays cordoned until helmsman-drain uncordon
+```
+Evictions honour PodDisruptionBudgets. If pods cannot leave within `DRAIN_TIMEOUT` seconds (default 300, `0` turns draining off):
+- an automatic update is postponed: the node takes pods again and retries within 30 minutes, inside the window
+- `install` keeps the new version for the next reboot but does not reboot
+- `rollback` reboots anyway
+
+`--no-drain` skips the drain. Static pods, DaemonSet pods and pods without a controller stay and come back with the node. `emptyDir` data is lost when a pod moves, as with any eviction. A plain `reboot` does not drain.
+
+The node uses its kubelet certificate for this, so there is nothing to set up, and it cannot evict pods on other nodes.
+
 ## Machine settings
 Configure the machine (applies on the next boot):
 ```sh
 helmsman-config set HOSTNAME=edge-7 ADDRESS=192.168.1.20/24 GATEWAY=192.168.1.1 DNS=192.168.1.1
 helmsman-config show
 ```
-Other keys: `INTERFACE`, `NTP`, `NODE_LABELS`, `NODE_TAINTS`, `LOG_MAX_MB`, `SSH_PORT`, `WATCHDOG_TIMEOUT`, `UPDATE_CHANNEL`, `UPDATE_INTERVAL`, `UPDATE_WINDOW` (the update settings take effect at the next check, without a reboot). Without `ADDRESS` the node uses DHCP.
+Other keys: `INTERFACE`, `NTP`, `NODE_LABELS`, `NODE_TAINTS`, `LOG_MAX_MB`, `SSH_PORT`, `WATCHDOG_TIMEOUT`, `UPDATE_CHANNEL`, `UPDATE_INTERVAL`, `UPDATE_WINDOW`, `DRAIN_TIMEOUT` (the update and drain settings take effect at the next check, without a reboot). Without `ADDRESS` the node uses DHCP.
 
 Enable SSH by adding a key (nothing listens until you do):
 ```sh
