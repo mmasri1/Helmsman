@@ -41,6 +41,13 @@ for c in $(cat /sys/fs/cgroup/cgroup.controllers); do
 done
 mount --make-rshared /
 
+# The cluster's network add-on installs its CNI plugins and config from a DaemonSet, into
+# directories of the read-only root: keep both on /var, or a joined node never gets ready.
+for m in net.d:/etc/cni/net.d bin:/opt/cni/bin; do
+  mkdir -p "/var/lib/helmsman/cni/${m%%:*}"
+  mount --bind "/var/lib/helmsman/cni/${m%%:*}" "${m#*:}" || echo "helmsman: cannot make ${m#*:} writable" >&2
+done
+
 # Per-machine settings from /var (helmsman-config): host name and /run/hosts.
 helmsman-config apply || hostname "$(cat /etc/hostname)"
 ip link set lo up

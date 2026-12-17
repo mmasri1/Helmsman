@@ -9,6 +9,7 @@ rm -f /var/lib/helmsman/watchdog.boot
 sync
 # /var is the only read-write disk filesystem: unmount it (and container mounts under
 # it) cleanly, or at least remount it read-only so the next fsck finds it clean.
+umount /etc/cni/net.d /opt/cni/bin 2>/dev/null   # on /var too, see init
 umount -R /var 2>/dev/null || mount -o remount,ro /var 2>/dev/null
 umount -a -r 2>/dev/null
 case "$mode" in
