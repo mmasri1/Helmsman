@@ -10,6 +10,7 @@ A tiny, read-only Debian-based OS whose only job is to run Kubernetes pods.
 - Signed updates: a node only installs an OS image signed by a key it was built with
 - Automatic updates: nodes follow an update channel and update themselves in a maintenance window
 - Drain before reboot: pods move to other nodes before an update restarts theirs, within their PodDisruptionBudgets
+- Private registries: mirrors, private CAs and logins, so a node can run without Internet access
 - One image for every machine: per-machine settings are kept on `/var`
 - Rotated service logs, key-only SSH, and a watchdog that resets a hung node
 
@@ -21,7 +22,7 @@ scripts/make-image.sh     # build/helmsman.img and the update payload build/helm
 scripts/run-qemu.sh       # boot it on the serial console (root, no password)
 ```
 
-Tests are the `scripts/test-*.sh` scripts. The `*-boot.sh` ones boot QEMU and take several minutes. The `test-drain*.sh` ones run a real Kubernetes control plane on the build host, downloaded on first use.
+Tests are the `scripts/test-*.sh` scripts. The `*-boot.sh` ones boot QEMU and take several minutes. The `test-drain*.sh` ones run a real Kubernetes control plane on the build host, downloaded on first use. `test-registry-pull.sh` runs the image's containerd on the build host and needs sudo.
 
 ## On a node
 Join a kubeadm cluster (values come from `kubeadm token create --print-join-command`):
@@ -81,6 +82,21 @@ Evictions honour PodDisruptionBudgets. If pods cannot leave within `DRAIN_TIMEOU
 
 The node uses its kubelet certificate for this, so there is nothing to set up, and it cannot evict pods on other nodes.
 
+## Private registries and mirrors
+```sh
+helmsman-registry mirror docker.io https://mirror.lan            # ask the mirror first, then Docker Hub
+helmsman-registry mirror registry.k8s.io https://harbor.lan/k8s --only   # a project on a server, and nothing else
+helmsman-registry ca harbor.lan ca.crt                           # trust its private CA
+helmsman-registry login harbor.lan 'robot$node'                  # asks for the password
+helmsman-registry test registry.k8s.io/pause:3.10                # which server has it, and what is wrong with the others
+helmsman-registry list
+```
+Names are as in an image reference, with the port if there is one. A mirror's CA and login go by the mirror's own name. `mirror default URL` is for every registry without settings of its own, and a registry that only speaks HTTP is its own mirror: `mirror reg.lan:5000 http://reg.lan:5000 --only`.
+
+Mirrors and CAs take effect at the next pull. A changed login restarts containerd; running pods keep running. The settings also apply to the pause image, so a node with `--only` mirrors for `registry.k8s.io` and the registries of its pods needs no Internet access.
+
+A pod's `imagePullSecrets` replace the node's login for its images, on mirrors too. Every pod on the node can use images the node's login can pull, and the password is stored readable by root in `/var/lib/helmsman/registries.conf`: use a read-only robot account.
+
 ## Machine settings
 Configure the machine (applies on the next boot):
 ```sh
@@ -106,6 +122,13 @@ helmsman-watchdog status
 JOIN_ENV=join.env MACHINE_CONF=machine.conf AUTHORIZED_KEYS=~/.ssh/id_ed25519.pub scripts/make-image.sh
 ```
 `join.env` holds `SERVER=`, `TOKEN=` and `CA_HASH=`, so every machine joins on first boot.
+
+Registry settings can be prepared on the build host and baked in too:
+```sh
+export HELMSMAN_REGISTRIES=registries.conf
+sh overlay/usr/sbin/helmsman-registry mirror docker.io https://mirror.lan --only
+REGISTRIES=registries.conf scripts/make-image.sh
+```
 
 ## Disk layout
 | Partition | Holds |

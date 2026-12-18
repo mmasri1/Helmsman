@@ -82,6 +82,7 @@ check "the second mirror when the first is down" 'reg mirror "$REGLAN" http://pl
 check "a plain HTTP registry, as its own --only mirror" 'reg mirror "$PLAIN" "http://$PLAIN" --only && pull "$PLAIN/app:1" && served plain'
 check "default: any other registry, told which one is meant" 'reg mirror default "http://$PLAIN" --only && pull other.example/any/thing:1 && grep -q "ns=other.example" "$T/plain.log" && served plain'
 check "remove: the registry is asked directly again" 'reg remove mirror "$REGLAN" && pull "$REGLAN/app:1" && served reg && ! asked plain'
+check "a pod's own pull secret replaces the node's login, on a mirror too" 'reg mirror "$REGLAN" "https://$MIRROR" && cri rmi --all >/dev/null 2>&1; : > "$T/mirror.log"; : > "$T/reg.log"; cri pull --creds me:pw "$REGLAN/shared:1" >"$T/out" 2>&1 && grep -q "/token.* 401$" "$T/mirror.log" && ! served mirror && served reg'
 
 # helmsman-registry test: the same answers as the pulls, without pulling.
 reg mirror "$REGLAN" http://plain.lan:1 "https://$MIRROR"
