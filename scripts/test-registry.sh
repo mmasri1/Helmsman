@@ -31,6 +31,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyou
 # Nothing set.
 check "nothing set: list is empty" '[ -z "$(sh "$REG" list)" ]'
 check "nothing set: containerd gets the image's own config" 'reg apply && cmp -s "$RUN/containerd.toml" overlay/etc/containerd/config.toml && [ -z "$(ls "$RUN/certs.d")" ]'
+check "containerd looks for mirrors where they are written" '[ "$(toml overlay/etc/containerd/config.toml "d[\"plugins\"][\"io.containerd.grpc.v1.cri\"][\"registry\"][\"config_path\"]")" = /run/helmsman/registry/certs.d ]'
 
 # Mirrors.
 check "mirrors are tried in order, then the registry" 'reg mirror docker.io https://a.lan http://b.lan:5000/ && [ "$(hosts docker.io "list(d[\"host\"]), d.get(\"server\")")" = "(['"'https://a.lan', 'http://b.lan:5000'"'], None)" ]'

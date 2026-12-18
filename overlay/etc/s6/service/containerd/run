@@ -1,4 +1,7 @@
 #!/bin/sh
 exec 2>&1
 mkdir -p /run/containerd
-exec containerd --config /etc/containerd/config.toml
+# This config plus the registry logins of this machine; without them if that fails.
+CONFIG=/run/helmsman/registry/containerd.toml
+helmsman-registry apply || { echo "containerd: registry settings not applied"; CONFIG=/etc/containerd/config.toml; }
+exec containerd --config "$CONFIG"
