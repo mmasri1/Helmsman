@@ -37,13 +37,13 @@ check "containerd looks for mirrors where they are written" '[ "$(toml overlay/e
 check "mirrors are tried in order, then the registry" 'reg mirror docker.io https://a.lan http://b.lan:5000/ && [ "$(hosts docker.io "list(d[\"host\"]), d.get(\"server\")")" = "(['"'https://a.lan', 'http://b.lan:5000'"'], None)" ]'
 check "a mirror is only for pulls" '[ "$(hosts docker.io "d[\"host\"][\"https://a.lan\"]")" = "{'"'capabilities': ['pull', 'resolve']"'}" ]'
 check "--only: the last mirror takes the registry's place" 'reg mirror registry.k8s.io https://a.lan https://b.lan --only && [ "$(hosts registry.k8s.io "list(d[\"host\"]), d[\"server\"]")" = "(['"'https://a.lan'], 'https://b.lan'"')" ]'
-check "--only with one mirror" 'reg mirror --only ghcr.io https://b.lan && [ "$(hosts ghcr.io "d")" = "{'"'server': 'https://b.lan', 'capabilities': ['pull', 'resolve']"'}" ]'
+check "--only with one mirror" 'reg mirror --only ghcr.io https://b.lan && [ "$(hosts ghcr.io "d")" = "{'"'server': 'https://b.lan', 'capabilities': ['pull', 'resolve'], 'host': {}"'}" ]'
 check "a path is a project under /v2" 'reg mirror quay.io https://harbor.lan/quay https://art.lan/api/docker/q/v2 && [ "$(hosts quay.io "[(k, v[\"override_path\"]) for k, v in d[\"host\"].items()]")" = "[('"'https://harbor.lan/v2/quay', True), ('https://art.lan/api/docker/q/v2'"', True)]" ]'
 check "default is for every other registry" 'reg mirror default https://all.lan && [ "$(hosts _default "list(d[\"host\"])")" = "['"'https://all.lan'"']" ]'
 check "setting a mirror again replaces it" 'reg mirror docker.io https://c.lan && [ "$(hosts docker.io "list(d[\"host\"])")" = "['"'https://c.lan'"']" ] && [ "$(grep -c "^mirror docker.io" "$CONF")" = 1 ]'
 
 # CAs: by host name, for the registry itself and wherever the host is a mirror.
-check "ca for a registry" 'reg ca reg.lan:5000 "$T/ca.crt" && said "1 CA certificate" && [ "$(hosts reg.lan:5000 "d")" = "{'"'ca': '$RUN/ca/reg.lan:5000.crt'"'}" ] && cmp -s "$RUN/ca/reg.lan:5000.crt" "$T/ca.crt"'
+check "ca for a registry" 'reg ca reg.lan:5000 "$T/ca.crt" && said "1 CA certificate" && [ "$(hosts reg.lan:5000 "d")" = "{'"'ca': '$RUN/ca/reg.lan:5000.crt', 'host': {}"'}" ] && cmp -s "$RUN/ca/reg.lan:5000.crt" "$T/ca.crt"'
 check "ca for a mirror, from stdin" 'reg ca c.lan - < "$T/ca.crt" && [ "$(hosts docker.io "d[\"host\"][\"https://c.lan\"][\"ca\"]")" = "$RUN/ca/c.lan.crt" ]'
 check "ca for an --only mirror" 'reg ca b.lan "$T/ca.crt" && [ "$(hosts ghcr.io "d[\"ca\"]")" = "$RUN/ca/b.lan.crt" ]'
 check "a private key next to the certificate is not kept" 'cat "$T/ca.key" "$T/ca.crt" | reg ca k.lan - && ! grep -rq PRIVATE "$RUN/ca" && ! sed -n "s/^ca k.lan //p" "$CONF" | base64 -d | grep -q PRIVATE'

@@ -114,12 +114,14 @@ host_options() { # URL INDENT: the hosts.toml lines for this server
 }
 # Every registry that needs a hosts.toml: those with a mirror, and those with a CA.
 registries() { { of mirror; of ca; } | awk '!seen[$2]++ { print $2 }'; }
+# containerd 1.7 ignores the top-level keys of a file without a [host] table, so there is always one.
 hosts_toml() { # REGISTRY
   line=$(one mirror "$1")
   set -- "$1" $line
   echo "# $1, written by helmsman-registry; changes here are lost."
   if [ $# -eq 1 ]; then # only a CA
     echo "ca = \"$RUN/ca/$1.crt\""
+    echo "[host]"
     return
   fi
   reg=$1 mode=$4; shift 4
@@ -131,6 +133,7 @@ hosts_toml() { # REGISTRY
   elif [ -n "$(one ca "$reg")" ]; then
     echo "ca = \"$RUN/ca/$reg.crt\""
   fi
+  echo "[host]"
   while [ $# -gt 0 ]; do
     if [ $# -gt 1 ] || [ "$mode" = fallback ]; then
       printf '\n[host."%s"]\n' "$(endpoint "$1")"
