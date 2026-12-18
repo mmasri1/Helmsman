@@ -1,0 +1,264 @@
+#!/bin/sh
+# helmsman-registry: registry mirrors, private CAs and logins for the images this node pulls.
+#
+#   helmsman-registry list                         # what is set (never prints a password)
+#   helmsman-registry mirror REGISTRY URL... [--only]   # pull REGISTRY's images from URL(s), tried in order
+#   helmsman-registry ca HOST FILE|-               # trust the CA certificate(s) in a PEM file for HOST
+#   helmsman-registry login HOST USER [FILE|-]     # log in to HOST; password from FILE, stdin or a prompt
+#   helmsman-registry remove mirror|ca|login NAME
+#   helmsman-registry check [FILE]                 # validate a settings file (default: this machine's)
+#   helmsman-registry apply                        # run when containerd starts: write its registry files
+#
+# REGISTRY and HOST are names as in an image reference, with the port if there is one:
+# docker.io, registry.k8s.io, harbor.lan:8443. `mirror default URL` is for every registry that
+# has no settings of its own. If no mirror has an image the registry itself is asked, unless
+# --only is given. A URL with a path is a project on that server: https://harbor.lan/hub pulls
+# from https://harbor.lan/v2/hub/... (a path that already has a v2 component is used as it is).
+# A mirror's CA and login go by the mirror's own host name.
+#
+# Settings are one file on the data partition, /var/lib/helmsman/registries.conf (0600), one
+# per line, read as data and never sourced:
+#   mirror REGISTRY fallback|only URL...
+#   ca HOST BASE64-OF-THE-PEM
+#   login HOST BASE64-OF-USER:PASSWORD
+# HELMSMAN_REGISTRIES names another file, to prepare one on the build host for make-image.sh.
+#
+# Mirrors and CAs take effect at the next pull. containerd reads logins when it starts, so a
+# changed login restarts it; running pods are not affected.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# HELMSMAN_ROOT prefixes every path (tests run this on the build host).
+R=${HELMSMAN_ROOT-}
+CONF=${HELMSMAN_REGISTRIES:-$R/var/lib/helmsman/registries.conf}
+BASE=$R/etc/containerd/config.toml
+RUN=$R/run/helmsman/registry
+
+die() { echo "helmsman-registry: $*" >&2; exit 1; }
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+HOST_RE='([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*(:[1-9][0-9]{0,4})?'
+matches() { [ "$(printf '%s\n' "$1" | wc -l)" = 1 ] && printf '%s\n' "$1" | grep -Eq "^$2\$"; }
+is_registry() { # as in an image reference: without a dot or a port it would be a Docker Hub user
+  matches "$1" "$HOST_RE" || return 1
+  case $1 in *.*|*:*|localhost) ;; *) return 1 ;; esac
+}
+is_url() { matches "$1" "https?://$HOST_RE(/[A-Za-z0-9._~-]+)*"; }
+url_host() { u=${1#*://}; echo "${u%%/*}"; }
+unb64() { printf '%s' "$1" | base64 -d 2>/dev/null; }
+pem_certs() { # stdin -> the certificates in it, and nothing else (no keys, no text)
+  openssl crl2pkcs7 -nocrl -certfile /dev/stdin 2>/dev/null | openssl pkcs7 -print_certs 2>/dev/null \
+    | sed -n '/^-----BEGIN CERTIFICATE-----$/,/^-----END CERTIFICATE-----$/p'
+}
+
+# valid KIND NAME ARGS...: prints nothing and succeeds, or prints why not and fails.
+valid() {
+  kind=$1; name=${2-}
+  case $kind in mirror|ca|login) ;; *) echo "unknown setting"; return 1 ;; esac
+  { [ "$kind" = mirror ] && [ "$name" = default ]; } || is_registry "$name" \
+    || { echo "'$name' is not a registry host name, like docker.io or harbor.lan:8443"; return 1; }
+  shift 2
+  case $kind in
+    mirror)
+      case ${1-} in fallback|only) ;; *) echo "expected fallback or only, then URLs"; return 1 ;; esac
+      shift; [ $# -gt 0 ] || { echo "needs at least one mirror URL"; return 1; }
+      for u in "$@"; do is_url "$u" || { echo "'$u' is not an http(s) URL of a mirror, like https://mirror.lan"; return 1; }; done ;;
+    ca)
+      [ $# -eq 1 ] && [ -n "$(unb64 "$1" | pem_certs)" ] || { echo "has no PEM certificate"; return 1; } ;;
+    login)
+      [ $# -eq 1 ] && unb64 "$1" | grep -aq '^[^:][^:]*:.' || { echo "is not base64 of USER:PASSWORD"; return 1; } ;;
+  esac
+}
+
+# load FILE: its valid settings in $SET, the last one of a kind and name wins; errors go to $ERRS.
+SET= ERRS=
+load() {
+  SET= ERRS=; n=0
+  [ -r "$1" ] || return 0
+  set -f
+  while IFS= read -r l; do
+    n=$((n+1))
+    set -- $l
+    case ${1-} in ''|'#'*) continue ;; esac
+    if why=$(valid "$@"); then
+      SET="$SET$*
+"
+    else # never the line itself: it may hold a password
+      ERRS="${ERRS}line $n: ${1}${2:+ $2}: $why
+"
+    fi
+  done <<L
+$(tr -d '\r' < "$1")
+L
+  set +f
+  SET=$(printf '%s' "$SET" | tac | awk '!seen[$1, $2]++' | tac)
+}
+of() { printf '%s\n' "$SET" | awk -v k="$1" '$1 == k'; }                       # all of a kind
+one() { printf '%s\n' "$SET" | awk -v k="$1" -v n="$2" '$1 == k && $2 == n'; } # one setting's line
+
+put() { # FILE: stdin -> FILE, whole or not at all
+  mkdir -p "${1%/*}"; cat > "$1.new"; mv "$1.new" "$1"
+}
+
+# A mirror URL as containerd wants it: with a path, the API root (/v2) is spelled out.
+endpoint() {
+  h=$(url_host "$1"); p=${1#*://"$h"}
+  case $p/ in //|/|*/v2/*) ;; *) p=/v2$p ;; esac
+  echo "${1%%://*}://$h$p"
+}
+host_options() { # URL INDENT: the hosts.toml lines for this server
+  echo "$2capabilities = [\"pull\", \"resolve\"]"
+  h=$(url_host "$1"); p=${1#*://"$h"}
+  [ -z "$p" ] || echo "$2override_path = true"
+  [ -z "$(one ca "$h")" ] || echo "$2ca = \"$RUN/ca/$h.crt\""
+}
+# Every registry that needs a hosts.toml: those with a mirror, and those with a CA.
+registries() { { of mirror; of ca; } | awk '!seen[$2]++ { print $2 }'; }
+hosts_toml() { # REGISTRY
+  line=$(one mirror "$1")
+  set -- "$1" $line
+  echo "# $1, written by helmsman-registry; changes here are lost."
+  if [ $# -eq 1 ]; then # only a CA
+    echo "ca = \"$RUN/ca/$1.crt\""
+    return
+  fi
+  reg=$1 mode=$4; shift 4
+  # "server" is asked last: the registry itself unless it is named here. Top-level keys come first.
+  if [ "$mode" = only ]; then
+    for last in "$@"; do :; done
+    echo "server = \"$(endpoint "$last")\""
+    host_options "$last" ""
+  elif [ -n "$(one ca "$reg")" ]; then
+    echo "ca = \"$RUN/ca/$reg.crt\""
+  fi
+  while [ $# -gt 0 ]; do
+    if [ $# -gt 1 ] || [ "$mode" = fallback ]; then
+      printf '\n[host."%s"]\n' "$(endpoint "$1")"
+      host_options "$1" "  "
+    fi
+    shift
+  done
+}
+containerd_toml() { # the image's own config plus the logins
+  cat "$BASE"
+  of login | while read -r _ h b; do
+    [ "$h" != docker.io ] || h=registry-1.docker.io   # where Docker Hub really answers
+    printf '\n[plugins."io.containerd.grpc.v1.cri".registry.configs."%s".auth]\n  auth = "%s"\n' "$h" "$b"
+  done
+}
+apply() { # from $SET
+  mkdir -p "$R/run/helmsman" "$RUN"; chmod 0700 "$RUN"
+  rm -rf "$RUN/new"; mkdir -p "$RUN/new"
+  of ca | while read -r _ h b; do unb64 "$b" | pem_certs | put "$RUN/ca/$h.crt"; done
+  registries | while read -r reg; do
+    d=$reg; [ "$reg" != default ] || d=_default
+    hosts_toml "$reg" | put "$RUN/certs.d/$d/hosts.toml"
+    : > "$RUN/new/$d"
+  done
+  mkdir -p "$RUN/certs.d" "$RUN/ca"
+  for d in "$RUN"/certs.d/*; do [ -e "$RUN/new/${d##*/}" ] || rm -rf "$d"; done
+  for f in "$RUN"/ca/*.crt; do
+    h=${f##*/}; [ -n "$(one ca "${h%.crt}")" ] || rm -f "$f"
+  done
+  rm -rf "$RUN/new"
+  containerd_toml | put "$RUN/containerd.toml"
+}
+
+save() { # $SET, the new settings
+  mkdir -p "${CONF%/*}"
+  { echo "# Helmsman registry settings (helmsman-registry). Holds passwords: keep it private."
+    printf '%s\n' "$SET"; } | grep -v '^$' | put "$CONF"
+  sync "$CONF" 2>/dev/null || true
+  [ -z "${HELMSMAN_REGISTRIES-}" ] || return 0   # a file for make-image.sh, not this machine's
+  before=$(cksum < "$RUN/containerd.toml" 2>/dev/null || true)
+  apply
+  if [ -z "$R" ] && [ -d /run/service/containerd ] && [ "$before" != "$(cksum < "$RUN/containerd.toml")" ]; then
+    s6-svc -r /run/service/containerd && echo "helmsman-registry: containerd restarted"
+  fi
+}
+change() { # KIND NAME ARGS...: validate, then replace or add that one setting
+  why=$(valid "$@") || die "$1: $why"
+  SET=$(printf '%s\n' "$SET" | awk -v k="$1" -v n="$2" '!($1 == k && $2 == n)'; printf '%s\n' "$*")
+  save
+}
+warn() { [ -z "$ERRS" ] || printf '%s' "$ERRS" | sed 's/^/helmsman-registry: ignored: /' >&2; }
+input() { # FILE|-
+  [ "$1" = - ] && { cat; return; }
+  [ -r "$1" ] || die "cannot read $1"
+  cat "$1"
+}
+
+umask 022; mkdir -p "${CONF%/*}" 2>/dev/null || true
+umask 077   # passwords: in the settings, and in the config containerd gets
+cmd=${1-}; [ $# -gt 0 ] && shift
+case $cmd in
+  list)
+    [ $# -eq 0 ] || usage
+    load "$CONF"; warn
+    of mirror | while read -r _ reg mode urls; do
+      [ "$mode" = only ] && mode="(only)" || mode="(then the registry itself)"
+      echo "mirror  $reg -> $urls $mode"
+    done
+    of ca | while read -r _ h b; do
+      unb64 "$b" | openssl x509 -noout -subject -enddate | tr '\n' ' ' \
+        | sed "s/^subject= */ca      $h  /; s/ notAfter=/, expires /; s/ *\$//"; echo
+    done
+    of login | while read -r _ h b; do echo "login   $h  $(unb64 "$b" | cut -d: -f1)"; done ;;
+  mirror)
+    reg= urls= mode=fallback
+    for a in "$@"; do
+      case $a in
+        --only) mode=only ;;
+        -*) usage ;;
+        *[[:space:]]*) die "mirror: '$a' is not a registry or a URL" ;;
+        *) if [ -z "$reg" ]; then reg=$a; else urls="$urls ${a%/}"; fi ;;
+      esac
+    done
+    [ -n "$urls" ] || usage
+    load "$CONF"; warn
+    set -f; change mirror "$reg" $mode $urls; set +f
+    echo "helmsman-registry: $reg is pulled from$urls" ;;
+  ca)
+    [ $# -eq 2 ] || usage
+    pem=$(input "$2") || exit 1
+    pem=$(printf '%s\n' "$pem" | pem_certs)
+    load "$CONF"; warn
+    change ca "$1" "$(printf '%s\n' "$pem" | base64 -w0)"
+    echo "helmsman-registry: $1: $(printf '%s\n' "$pem" | grep -c BEGIN) CA certificate(s) trusted" ;;
+  login)
+    { [ $# -eq 2 ] || [ $# -eq 3 ]; } || usage
+    case $2 in ''|*:*) die "login: a user name cannot be empty or contain ':'" ;; esac
+    if [ $# -eq 2 ] && [ -t 0 ]; then
+      printf 'Password for %s at %s: ' "$2" "$1" >&2
+      trap 'stty echo; exit 1' INT TERM; stty -echo; IFS= read -r pw || true; stty echo; trap - INT TERM; echo >&2
+    else
+      pw=$(input "${3:--}") || exit 1
+    fi
+    cr=$(printf '\r'); pw=${pw%"$cr"}
+    [ -n "$pw" ] || die "login: the password is empty"
+    [ "$(printf '%s\n' "$pw" | wc -l)" = 1 ] || die "login: the password has more than one line"
+    load "$CONF"; warn
+    change login "$1" "$(printf '%s' "$2:$pw" | base64 -w0)"
+    echo "helmsman-registry: $1: logged in as $2 for image pulls (not tried yet)" ;;
+  remove)
+    [ $# -eq 2 ] || usage
+    case $1 in mirror|ca|login) ;; *) usage ;; esac
+    load "$CONF"; warn
+    [ -n "$(one "$1" "$2")" ] || die "no $1 for $2 (see helmsman-registry list)"
+    SET=$(printf '%s\n' "$SET" | awk -v k="$1" -v n="$2" '!($1 == k && $2 == n)')
+    save
+    echo "helmsman-registry: $1 for $2 removed" ;;
+  check)
+    [ $# -le 1 ] || usage
+    f=${1:-$CONF}
+    [ -r "$f" ] || die "cannot read $f"
+    load "$f"
+    if [ -n "$ERRS" ]; then printf '%s' "$ERRS" | sed "s|^|$f: |" >&2; exit 1; fi
+    echo "$f: ok, $(printf '%s\n' "$SET" | grep -c .) setting(s)" ;;
+  apply)
+    [ $# -eq 0 ] || usage
+    load "$CONF"; warn
+    apply ;;
+  -h|--help|'') usage ;;
+  *) die "unknown command: $cmd" ;;
+esac
