@@ -82,6 +82,17 @@ check "the second mirror when the first is down" 'reg mirror "$REGLAN" http://pl
 check "a plain HTTP registry, as its own --only mirror" 'reg mirror "$PLAIN" "http://$PLAIN" --only && pull "$PLAIN/app:1" && served plain'
 check "default: any other registry, told which one is meant" 'reg mirror default "http://$PLAIN" --only && pull other.example/any/thing:1 && grep -q "ns=other.example" "$T/plain.log" && served plain'
 check "remove: the registry is asked directly again" 'reg remove mirror "$REGLAN" && pull "$REGLAN/app:1" && served reg && ! asked plain'
+
+# helmsman-registry test: the same answers as the pulls, without pulling.
+reg mirror "$REGLAN" http://plain.lan:1 "https://$MIRROR"
+check "test: each server's answer, and the one a pull would use" 'reg test "$REGLAN/app:1" && said "plain.lan:1  .*connect" && said "$MIRROR  404, no such image" && said "reg.lan:[0-9]*  has it (logged in): sha256:[0-9a-f]\{64\}  <- pulled from here"'
+check "test: only the first server that has it is used" 'reg test "$REGLAN/shared:1" && [ "$(grep -c "has it" "$T/out")" = 2 ] && [ "$(grep "pulled from" "$T/out" | grep -c "$MIRROR")" = 1 ]'
+check "test: token login, Docker Hub short name, project path" 'reg test box && said "^docker.io/library/box, latest:" && said "hub  has it (logged in)"'
+check "test: default mirror, by digest" 'D=$(grep -o "sha256:[0-9a-f]*" "$T/out" | head -1); reg test "other.example/any/thing:1@$D" && said "has it: $D"'
+check "test: no server has it: exit 1" '! reg test box/none:2 && said "404, no such image" && said "no server has docker.io/box/none 2"'
+check "test: a wrong password is told from a missing login" 'echo no | reg login "$REGLAN" me; ! reg test "$REGLAN/app:1" && said "401, login refused" && reg remove login "$REGLAN" && ! reg test "$REGLAN/app:1" && said "wants a login and there is none"'
+check "test: an untrusted CA is named" 'reg remove ca "$REGLAN"; ! reg test "$REGLAN/app:1" && said "reg.lan:[0-9]*  .*certificate"'
+check "test: an odd image name refused" '! reg test "box\"x" && said "not an image reference"'
 check "crictl info: containerd runs with the CRI settings of the image" '[ "$(cri info | jq -r ".config.containerd.runtimes.runc.options.SystemdCgroup, .config.sandboxImage" | tr "\n" " ")" = "false registry.k8s.io/pause:3.10 " ]'
 
 echo "$pass passed, $failed failed"

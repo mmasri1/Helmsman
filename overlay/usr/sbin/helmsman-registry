@@ -6,6 +6,7 @@
 #   helmsman-registry ca HOST FILE|-               # trust the CA certificate(s) in a PEM file for HOST
 #   helmsman-registry login HOST USER [FILE|-]     # log in to HOST; password from FILE, stdin or a prompt
 #   helmsman-registry remove mirror|ca|login NAME
+#   helmsman-registry test IMAGE                   # ask each server for IMAGE, as a pull would, without pulling
 #   helmsman-registry check [FILE]                 # validate a settings file (default: this machine's)
 #   helmsman-registry apply                        # run when containerd starts: write its registry files
 #
@@ -35,7 +36,7 @@ BASE=$R/etc/containerd/config.toml
 RUN=$R/run/helmsman/registry
 
 die() { echo "helmsman-registry: $*" >&2; exit 1; }
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 HOST_RE='([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*(:[1-9][0-9]{0,4})?'
 matches() { [ "$(printf '%s\n' "$1" | wc -l)" = 1 ] && printf '%s\n' "$1" | grep -Eq "^$2\$"; }
@@ -167,6 +168,76 @@ apply() { # from $SET
   containerd_toml | put "$RUN/containerd.toml"
 }
 
+# ask URL HOST [AUTHORIZATION]: a HEAD request with HOST's CA; prints the status (or curl's
+# error) and leaves the headers in $tmp/head. Redirects are followed, without the login on
+# another host (curl drops it). The header goes in on stdin, out of sight of ps.
+ask() {
+  ca=; [ -z "$(one ca "$2")" ] || ca=$RUN/ca/$2.crt
+  : > "$tmp/head"
+  printf '%s\n' "${3:+header = \"Authorization: $3\"}" | curl -sS -I -L -K - --proto =http,https --max-time 20 \
+    ${ca:+--cacert "$ca"} -o "$tmp/head" -w '%{http_code}' \
+    -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+    --url "$1" 2>"$tmp/err" || { sed -n '1s/^curl: ([0-9]*) //p' "$tmp/err"; return 1; }
+}
+header() { tr -d '\r' < "$tmp/head" | sed -n "s/^$1: *//Ip" | tail -n 1; }
+# try URL HOST REPO: like ask, and answers a request for a login the way containerd does.
+try() {
+  code=$(ask "$1" "$2") || { echo "$code"; return 1; }
+  login=$(one login "$2" | cut -d' ' -f3)
+  if [ "$code" = 401 ]; then
+    ch=$(header www-authenticate)
+    case $ch in
+      [Bb]asic*)
+        [ -n "$login" ] || { echo "401, wants a login and there is none for $2"; return 1; }
+        code=$(ask "$1" "$2" "Basic $login") || { echo "$code"; return 1; } ;;
+      [Bb]earer*)
+        param() { printf '%s\n' "$ch" | sed -n "s/.*[ ,]$1=\"\([^\"]*\)\".*/\1/p"; }
+        realm=$(param realm); th=$(url_host "$realm")
+        ca=; [ -z "$(one ca "$th")" ] || ca=$RUN/ca/$th.crt
+        token=$(printf '%s\n' "${login:+header = \"Authorization: Basic $login\"}" \
+          | curl -sS -f -G -K - --proto =http,https --max-time 20 ${ca:+--cacert "$ca"} \
+              --data-urlencode "service=$(param service)" --data-urlencode "scope=repository:$3:pull" --url "$realm" 2>"$tmp/err" \
+          | jq -r '.token // .access_token // empty' 2>/dev/null) || true
+        # Only characters a token has: it goes into a curl config line.
+        matches "$token" '[A-Za-z0-9._~+/=-]+' || { echo "no token from $realm: $(sed -n '1s/^curl: ([0-9]*) //p' "$tmp/err")"; return 1; }
+        code=$(ask "$1" "$2" "Bearer $token") || { echo "$code"; return 1; } ;;
+    esac
+  fi
+  case $code in
+    200) echo "has it${login:+ (logged in)}: $(header docker-content-digest)" ;;
+    401|403) if [ -n "$login" ]; then echo "$code, login refused"; else echo "$code, no login for $2"; fi; return 1 ;;
+    404) echo "404, no such image"; return 1 ;;
+    *) echo "status $code"; return 1 ;;
+  esac
+}
+test_image() { # IMAGE
+  matches "$1" '[A-Za-z0-9][A-Za-z0-9._/:@-]*' || die "test: '$1' is not an image reference"
+  img=$1; ref=latest
+  case $img in *@*) ref=${img#*@}; img=${img%%@*} ;; esac
+  case ${img##*/} in *:*) [ "$ref" != latest ] || ref=${img##*:}; img=${img%:*} ;; esac
+  reg=${img%%/*}
+  if [ "$reg" != "$img" ] && is_registry "$reg"; then repo=${img#*/}; else reg=docker.io repo=$img; fi
+  [ "$reg" != docker.io ] || case $repo in */*) ;; *) repo=library/$repo ;; esac
+  up=$reg; [ "$up" != docker.io ] || up=registry-1.docker.io
+  line=$(one mirror "$reg")
+  [ -n "$line" ] || [ -n "$(one ca "$reg")" ] || line=$(one mirror default)
+  set -- $line
+  mode=${3:-fallback}; [ $# -lt 3 ] || shift 3
+  [ "$mode" = only ] || set -- "$@" "https://$up"
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  echo "$reg/$repo, $ref:"; found=
+  for u in "$@"; do
+    e=$(endpoint "$u"); h=$(url_host "$u")
+    case $e in "${e%%://*}://$h") e=$e/v2; r=$repo ;; *) r=${e#*/v2}; r=${r#/}; r=${r:+$r/}$repo ;; esac
+    q=; [ "$h" = "$up" ] || q="?ns=$reg"
+    if why=$(try "$e/$repo/manifests/$ref$q" "$h" "$r"); then
+      [ -n "$found" ] || { found=1; why="$why  <- pulled from here"; }
+    fi
+    echo "  $u  $why"
+  done
+  [ -n "$found" ] || { echo "helmsman-registry: no server has $reg/$repo $ref for this node" >&2; exit 1; }
+}
+
 save() { # $SET, the new settings
   mkdir -p "${CONF%/*}"
   { echo "# Helmsman registry settings (helmsman-registry). Holds passwords: keep it private."
@@ -258,6 +329,11 @@ case $cmd in
     load "$f"
     if [ -n "$ERRS" ]; then printf '%s' "$ERRS" | sed "s|^|$f: |" >&2; exit 1; fi
     echo "$f: ok, $(printf '%s\n' "$SET" | grep -c .) setting(s)" ;;
+  test)
+    [ $# -eq 1 ] || usage
+    load "$CONF"; warn
+    apply   # the CA files; the same ones containerd has
+    test_image "$1" ;;
   apply)
     [ $# -eq 0 ] || usage
     load "$CONF"; warn
