@@ -11,6 +11,7 @@ A tiny, read-only Debian-based OS whose only job is to run Kubernetes pods.
 - Automatic updates: nodes follow an update channel and update themselves in a maintenance window
 - Drain before reboot: pods move to other nodes before an update restarts theirs, within their PodDisruptionBudgets
 - Private registries: mirrors, private CAs and logins, so a node can run without Internet access
+- Boots on BIOS and UEFI, fills the disk it is on, and installs itself from a USB stick
 - One image for every machine: per-machine settings are kept on `/var`
 - Rotated service logs, key-only SSH, and a watchdog that resets a hung node
 
@@ -20,9 +21,29 @@ scripts/setup-host.sh     # install build tooling
 scripts/build-rootfs.sh   # build the root filesystem
 scripts/make-image.sh     # build/helmsman.img and the update payload build/helmsman-root.ext4
 scripts/run-qemu.sh       # boot it on the serial console (root, no password)
+FIRMWARE=uefi scripts/run-qemu.sh   # the same through UEFI
 ```
 
-Tests are the `scripts/test-*.sh` scripts. The `*-boot.sh` ones boot QEMU and take several minutes. The `test-drain*.sh` ones run a real Kubernetes control plane on the build host, downloaded on first use. `test-registry-pull.sh` runs the image's containerd on the build host and needs sudo.
+Tests are the `scripts/test-*.sh` scripts. The `*-boot.sh` ones boot QEMU and take several minutes. The `test-drain*.sh` ones run a real Kubernetes control plane on the build host, downloaded on first use. `test-disk.sh` works on loop devices and needs sudo. `test-registry-pull.sh` runs the image's containerd on the build host and needs sudo.
+
+## Physical machines
+The default image has Debian's cloud kernel, which is for virtual machines. For physical ones, build with the generic kernel and write the image to a USB stick:
+```sh
+export OUT=build/metal
+KERNEL=generic scripts/build-rootfs.sh
+scripts/make-image.sh
+sudo dd if=build/metal/helmsman.img of=/dev/sdX bs=4M conv=fsync   # erases the stick
+```
+Boot the machine from the stick, log in on the screen or the serial console, and install onto the internal disk:
+```sh
+helmsman-disk list                                             # which disks would do, and why not the others
+helmsman-disk install /dev/nvme0n1 --set HOSTNAME=edge-7       # erases it, after asking for its name
+```
+The disk gets the running OS and the stick's settings, SSH keys and `join.env`; `--set` changes [machine settings](#machine-settings) on the way, so one stick does for many machines. Logs, images and the kubelet's certificate stay behind. Then power off, take out the stick and boot. A stick with a `join.env` joins the cluster itself when it boots, so leave that out of the image and run `helmsman-join` after installing if you do not want that.
+
+Secure Boot has to be off. Hardware that needs firmware files from Debian's `non-free-firmware` is not supported yet.
+
+At every boot the data partition takes the free space behind it, so `/var` fills whatever disk the image is on, also after a virtual disk was enlarged. `helmsman-config set GROW_DATA=no` leaves that space alone (seed it with `MACHINE_CONF` to have it from the first boot). `helmsman-disk status` shows the disk.
 
 ## On a node
 Join a kubeadm cluster (values come from `kubeadm token create --print-join-command`):
@@ -103,7 +124,7 @@ Configure the machine (applies on the next boot):
 helmsman-config set HOSTNAME=edge-7 ADDRESS=192.168.1.20/24 GATEWAY=192.168.1.1 DNS=192.168.1.1
 helmsman-config show
 ```
-Other keys: `INTERFACE`, `NTP`, `NODE_LABELS`, `NODE_TAINTS`, `LOG_MAX_MB`, `SSH_PORT`, `WATCHDOG_TIMEOUT`, `UPDATE_CHANNEL`, `UPDATE_INTERVAL`, `UPDATE_WINDOW`, `DRAIN_TIMEOUT` (the update and drain settings take effect at the next check, without a reboot). Without `ADDRESS` the node uses DHCP.
+Other keys: `INTERFACE`, `NTP`, `NODE_LABELS`, `NODE_TAINTS`, `LOG_MAX_MB`, `SSH_PORT`, `WATCHDOG_TIMEOUT`, `UPDATE_CHANNEL`, `UPDATE_INTERVAL`, `UPDATE_WINDOW`, `DRAIN_TIMEOUT`, `GROW_DATA` (the update and drain settings take effect at the next check, without a reboot). Without `ADDRESS` the node uses DHCP.
 
 Enable SSH by adding a key (nothing listens until you do):
 ```sh
@@ -133,10 +154,14 @@ REGISTRIES=registries.conf scripts/make-image.sh
 ## Disk layout
 | Partition | Holds |
 |---|---|
-| p1 boot | GRUB and the slot it boots |
+| p14 | GRUB for BIOS |
+| p15 EFI | GRUB for UEFI |
+| p1 boot | GRUB's menu and the slot it boots |
 | p2 root A | the OS, read-only |
 | p3 root B | the other OS copy, used by updates |
-| p4 data (`/var`) | images, kubelet state, config, SSH keys, logs |
+| p4 data (`/var`) | images, kubelet state, config, SSH keys, logs; the rest of the disk |
+
+Images from before UEFI support have an MBR disk with only p1 to p4. Nodes made from them keep working and take updates, but still boot through BIOS only.
 
 ## License
 MIT for Helmsman's own code (see [LICENSE](LICENSE)); packages in the image keep their own licenses. Helmsman is not affiliated with or endorsed by the Debian project.
