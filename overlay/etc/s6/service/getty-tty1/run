@@ -1,0 +1,6 @@
+#!/bin/sh
+# Test-only autologin on the attached screen, as on the serial console (see README): a physical
+# machine often has no serial port. Idle when there is no screen either.
+exec 2>&1
+[ -c /dev/tty1 ] || exec sleep infinity
+exec agetty --autologin root --noclear tty1 linux
