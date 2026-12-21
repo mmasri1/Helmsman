@@ -64,7 +64,7 @@ cp "$WWW/v2.ext4.sig" "$WWW/swapped.ext4.sig"       # a real release signature, 
 echo "ok: payloads $V2 (signed by release $REL, trusts next) and $V3 (signed by next $NEXT)"
 
 cp --sparse=always build/helmsman.img "$TESTIMG"
-OFF=$(( $(sfdisk -l -o Start "$TESTIMG" | tail -3 | head -1) * 512 ))
+OFF=$(( $(partx -rgo START -n 2 "$TESTIMG") * 512 ))
 set_keys "$TESTIMG?offset=$OFF" release
 echo "ok: slot A of the test image trusts the release key only"
 

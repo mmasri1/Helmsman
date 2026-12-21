@@ -50,7 +50,7 @@ echo "ok: payloads $V2 and $V3 (broken kubelet)"
 python3 -m http.server "$PORT" --directory "$WWW" >/dev/null 2>&1 &
 HPID=$!
 cp --sparse=always build/helmsman.img "$TESTIMG"
-SLOT_A="$TESTIMG?offset=$(( $(sfdisk -l -o Start "$TESTIMG" | tail -3 | head -1) * 512 ))"
+SLOT_A="$TESTIMG?offset=$(( $(partx -rgo START -n 2 "$TESTIMG") * 512 ))"
 drop_keys "$SLOT_A" > "$WWW/cmds"
 [ ! -s "$WWW/cmds" ] || { debugfs -w -f "$WWW/cmds" "$SLOT_A" >/dev/null 2>&1; echo "ok: update keys removed from the test copy"; }
 rm -f "$WWW/cmds"

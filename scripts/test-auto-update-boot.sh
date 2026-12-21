@@ -67,7 +67,7 @@ echo "ok: signed payloads $V2 and $V3 (broken kubelet); the channel names $V2"
 python3 -m http.server "$PORT" --directory "$WWW" >/dev/null 2>&1 &
 HPID=$!
 cp --sparse=always build/helmsman.img "$TESTIMG"
-OFF=$(( $(sfdisk -l -o Start "$TESTIMG" | tail -3 | head -1) * 512 ))
+OFF=$(( $(partx -rgo START -n 2 "$TESTIMG") * 512 ))
 set_key "$TESTIMG?offset=$OFF"
 echo "ok: slot A of the test image trusts the test's release key only"
 IMG=$TESTIMG scripts/run-qemu.sh < "$FIFO" > "$LOG" 2>&1 &

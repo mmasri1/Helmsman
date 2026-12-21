@@ -41,7 +41,7 @@ debugfs -w -f "$WWW/cmds" "$WWW/v2.ext4" >/dev/null 2>&1
 [ "$(debugfs -R 'cat /etc/helmsman-release' "$WWW/v2.ext4" 2>/dev/null | sed -n 's/^VERSION=//p')" = "$V2" ] || fail "could not make the payload"
 printf 'helmsman-channel-v1\nVERSION=%s\nPAYLOAD=v2.ext4\nSHA256=%s\n' "$V2" "$(sha256sum "$WWW/v2.ext4" | cut -d' ' -f1)" > "$WWW/latest"
 cp --sparse=always build/helmsman.img "$TESTIMG"
-SLOT_A="$TESTIMG?offset=$(( $(sfdisk -l -o Start "$TESTIMG" | tail -n 3 | head -n 1) * 512 ))"
+SLOT_A="$TESTIMG?offset=$(( $(partx -rgo START -n 2 "$TESTIMG") * 512 ))"
 drop_keys "$SLOT_A" > "$WWW/cmds"; debugfs -w -f "$WWW/cmds" "$SLOT_A" >/dev/null 2>&1
 python3 -m http.server "$PORT" --directory "$WWW" >/dev/null 2>&1 & HPID=$!
 scripts/test-control-plane.sh start "$CP" "$APIPORT" || fail "no control plane"

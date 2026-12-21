@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Pack build/rootfs into a BIOS/MBR bootable raw image: build/helmsman.img
-# Layout (A/B, see helmsman-update):
+# Pack build/rootfs into a raw GPT disk image that boots on BIOS and UEFI: build/helmsman.img
+# Layout (A/B, see helmsman-update). The numbers of p1 to p4 are also those of the MBR images
+# that came before, so an OS update boots on either kind of disk:
+#   p14 bios            GRUB's core image, for BIOS
+#   p15 helmsman-esp    EFI system partition: GRUB for UEFI, which goes on to p1
 #   p1 helmsman-boot    GRUB and its environment block (which slot to boot)
 #   p2 helmsman-root-a  the OS, slot A, mounted read-only
 #   p3 helmsman-root-b  the OS, slot B, empty until the first update
-#   p4 helmsman-data    /var, read-write
+#   p4 helmsman-data    /var, read-write; last on the disk, so it can grow (helmsman-disk)
 # It also writes the update payload: build/helmsman-root.ext4 (+ .sha256), the slot A
 # filesystem shrunk to fit, which `helmsman-update install` writes into the other slot.
 # With UPDATE_SIGN_KEY it is signed too (+ .sig). build/latest is the update channel file
@@ -14,14 +17,16 @@ set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 cd "$(dirname "$0")/.."
 
-ROOTFS=build/rootfs
-IMG=build/helmsman.img
-PAYLOAD=build/helmsman-root.ext4
+OUT=${OUT:-build}               # the build directory, as for build-rootfs.sh
+ROOTFS=$OUT/rootfs
+IMG=$OUT/helmsman.img
+PAYLOAD=$OUT/helmsman-root.ext4
 SIZE=${SIZE:-4G}
 BOOT_MIB=${BOOT_MIB:-64}
 SLOT_MIB=${SLOT_MIB:-1280}      # each root slot; the rest of the image goes to the data partition
 VERSION=${HELMSMAN_VERSION:-$(date -u +%Y%m%d)-$(git rev-parse --short HEAD 2>/dev/null || echo local)}
-MNT=build/mnt
+ESP_MIB=40                      # the smallest round size mkfs.vfat takes for FAT32
+MNT=$OUT/mnt
 # Optional: a join.env (SERVER, TOKEN, CA_HASH, ...; see helmsman-join) seeded onto the data
 # partition, so every machine booted from this image joins the cluster on its first boot.
 JOIN_ENV=${JOIN_ENV:-}
@@ -79,19 +84,23 @@ fi
 LOOP=
 cleanup() {
   set +e
-  for m in dev/pts dev proc sys var mnt; do sudo umount "$MNT/$m" 2>/dev/null; done
+  for m in mnt/efi dev/pts dev proc sys var mnt; do sudo umount "$MNT/$m" 2>/dev/null; done
   sudo umount "$MNT" 2>/dev/null
   [ -n "$LOOP" ] && sudo losetup -d "$LOOP"
 }
 trap cleanup EXIT
 
-rm -f "$IMG" "$PAYLOAD" "$PAYLOAD.sha256" "$PAYLOAD.sig" build/latest; truncate -s "$SIZE" "$IMG"
-a=$((1 + BOOT_MIB)); b=$((a + SLOT_MIB)); d=$((b + SLOT_MIB))
-sudo parted -s "$IMG" mklabel msdos \
-  mkpart primary ext2 1MiB "${a}MiB" set 1 boot on \
-  mkpart primary ext4 "${a}MiB" "${b}MiB" \
-  mkpart primary ext4 "${b}MiB" "${d}MiB" \
-  mkpart primary ext4 "${d}MiB" 100%
+rm -f "$IMG" "$PAYLOAD" "$PAYLOAD.sha256" "$PAYLOAD.sig" "$OUT/latest"; truncate -s "$SIZE" "$IMG"
+sfdisk -q "$IMG" <<T
+label: gpt
+first-lba: 2048
+${IMG}14 : start=1MiB, size=1MiB, type=21686148-6449-6E6F-744E-656564454649, name="bios"
+${IMG}15 : start=2MiB, size=${ESP_MIB}MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="helmsman-esp"
+${IMG}1 : start=$((2 + ESP_MIB))MiB, size=${BOOT_MIB}MiB, type=L, name="helmsman-boot"
+${IMG}2 : start=$((2 + ESP_MIB + BOOT_MIB))MiB, size=${SLOT_MIB}MiB, type=L, name="helmsman-root-a"
+${IMG}3 : start=$((2 + ESP_MIB + BOOT_MIB + SLOT_MIB))MiB, size=${SLOT_MIB}MiB, type=L, name="helmsman-root-b"
+${IMG}4 : start=$((2 + ESP_MIB + BOOT_MIB + 2 * SLOT_MIB))MiB, type=L, name="helmsman-data"
+T
 LOOP=$(sudo losetup --find --show --partscan "$IMG")
 sudo udevadm settle 2>/dev/null || true   # the partition nodes come from udev: mkfs must not race them
 # GRUB rewrites its environment block in place, which it can do on plain ext2.
@@ -99,10 +108,7 @@ sudo mkfs.ext2 -q -L helmsman-boot "${LOOP}p1"
 sudo mkfs.ext4 -q -L helmsman-root-a "${LOOP}p2"
 sudo mkfs.ext4 -q -L helmsman-root-b "${LOOP}p3"
 sudo mkfs.ext4 -q -L helmsman-data "${LOOP}p4"
-# The kernel finds its root by MBR partition id (disk signature + partition number), so the
-# same root filesystem boots from either slot and updates never depend on labels.
-PTUUID=$(sudo blkid -s PTUUID -o value "$LOOP")
-
+sudo mkfs.vfat -F 32 -n HELMSMANESP "${LOOP}p15" >/dev/null
 # The image's /var is seeded onto the data partition; the root keeps an empty mount point.
 mkdir -p "$MNT"; sudo mount "${LOOP}p2" "$MNT"
 sudo mkdir "$MNT/var"; sudo mount "${LOOP}p4" "$MNT/var"
@@ -150,19 +156,33 @@ fi
 
 sudo mount --bind /dev "$MNT/dev"; sudo mount -t devpts devpts "$MNT/dev/pts"
 sudo mount -t proc proc "$MNT/proc"; sudo mount -t sysfs sys "$MNT/sys"
-sudo chroot "$MNT" env DEBIAN_FRONTEND=noninteractive sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends grub-pc >/dev/null'
+sudo chroot "$MNT" env DEBIAN_FRONTEND=noninteractive sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends grub-pc grub-efi-amd64-bin >/dev/null'
 # GRUB lives on the boot partition, not in a slot: one boot loader picks between both slots.
 sudo mount "${LOOP}p1" "$MNT/mnt"
 sudo chroot "$MNT" grub-install --target=i386-pc --boot-directory=/mnt \
-  --modules="part_msdos ext2 regexp loadenv test" "$LOOP"
+  --modules="part_gpt ext2 regexp loadenv test" "$LOOP"
+# UEFI: one file at the path firmware looks for on any disk, so no boot entry is needed. It holds
+# every module it uses, and takes its menu and environment from p1 of the disk it was loaded from.
+sudo tee "$MNT/tmp/efi.cfg" >/dev/null <<'G'
+regexp --set=1:disk '^([^,]+),' "$root"
+set root=$disk,gpt1
+set prefix=($root)/grub
+G
+sudo mkdir -p "$MNT/mnt/efi"; sudo mount "${LOOP}p15" "$MNT/mnt/efi"
+sudo mkdir -p "$MNT/mnt/efi/EFI/BOOT"
+sudo chroot "$MNT" grub-mkimage -O x86_64-efi -o /mnt/efi/EFI/BOOT/BOOTX64.EFI -p /grub -c /tmp/efi.cfg \
+  part_gpt ext2 fat regexp loadenv test probe normal linux serial terminal echo minicmd ls cat configfile all_video
+sudo umount "$MNT/mnt/efi"; sudo rmdir "$MNT/mnt/efi"; sudo rm "$MNT/tmp/efi.cfg"
+sudo chroot "$MNT" env DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq grub-efi-amd64-bin >/dev/null
 sudo tee "$MNT/mnt/grub/grub.cfg" >/dev/null <<G
 # Helmsman A/B boot. Written by make-image.sh; helmsman-update only edits grubenv:
 #   slot=a|b      the slot that boots by default (the last one marked good)
 #   try_slot=a|b  boot this slot once; cleared before booting it, so a trial that never
 #                 gets marked good (panic, hang + reset, failed health check) falls back.
-serial --speed=115200
-terminal_input serial console
-terminal_output serial console
+if serial --speed=115200; then   # not every machine has a serial port
+  terminal_input serial console
+  terminal_output serial console
+fi
 set timeout=1
 load_env
 if [ "\$slot" != "b" ]; then set slot=a; fi
@@ -176,13 +196,17 @@ fi
 set default=\$boot_slot
 set disk=hd0
 regexp --set=1:disk '^([^,]+),' "\$root"
+# The kernel finds its root by partition id, read here from the disk GRUB booted from: the same
+# files work on every disk (helmsman-disk install), and updates never depend on labels.
+probe --set=root_a --part-uuid (\$disk,gpt2)
+probe --set=root_b --part-uuid (\$disk,gpt3)
 menuentry 'Helmsman (slot A)' --id a {
-  linux (\$disk,msdos2)/vmlinuz root=PARTUUID=$PTUUID-02 ro helmsman.slot=a panic=10 quiet console=ttyS0,115200n8 console=tty0
-  initrd (\$disk,msdos2)/initrd.img
+  linux (\$disk,gpt2)/vmlinuz root=PARTUUID=\$root_a ro helmsman.slot=a panic=10 quiet console=ttyS0,115200n8 console=tty0
+  initrd (\$disk,gpt2)/initrd.img
 }
 menuentry 'Helmsman (slot B)' --id b {
-  linux (\$disk,msdos3)/vmlinuz root=PARTUUID=$PTUUID-03 ro helmsman.slot=b panic=10 quiet console=ttyS0,115200n8 console=tty0
-  initrd (\$disk,msdos3)/initrd.img
+  linux (\$disk,gpt3)/vmlinuz root=PARTUUID=\$root_b ro helmsman.slot=b panic=10 quiet console=ttyS0,115200n8 console=tty0
+  initrd (\$disk,gpt3)/initrd.img
 }
 G
 sudo chroot "$MNT" grub-editenv /mnt/grub/grubenv create
@@ -204,7 +228,7 @@ e2fsck -fy "$PAYLOAD" >/dev/null || [ $? -le 1 ]
 resize2fs -M "$PAYLOAD" 2>/dev/null
 e2label "$PAYLOAD" helmsman-root
 tune2fs -U random "$PAYLOAD" >/dev/null   # never share a UUID with slot A
-(cd build && sha256sum "${PAYLOAD##*/}" > "${PAYLOAD##*/}.sha256")
+(cd "$OUT" && sha256sum "${PAYLOAD##*/}" > "${PAYLOAD##*/}.sha256")
 if [ -n "$UPDATE_SIGN_KEY" ]; then
   scripts/sign-update.sh sign "$UPDATE_SIGN_KEY" "$PAYLOAD"
   case " $key_ids " in *" $sign_id "*|"  ") ;; *)
@@ -213,7 +237,7 @@ elif [ -n "$key_ids" ]; then
   echo "note: this payload is unsigned; sign it with scripts/sign-update.sh sign KEY $PAYLOAD before nodes will install it" >&2
 fi
 printf 'helmsman-channel-v1\nVERSION=%s\nPAYLOAD=%s\nSHA256=%s\n' "$VERSION" "${PAYLOAD##*/}" \
-  "$(cut -d' ' -f1 "$PAYLOAD.sha256")" > build/latest
+  "$(cut -d' ' -f1 "$PAYLOAD.sha256")" > "$OUT/latest"
 echo "image ready: $IMG ($(du -h "$IMG" | cut -f1) used of $SIZE), version $VERSION"
 echo "update payload: $PAYLOAD ($(du -h --apparent-size "$PAYLOAD" | cut -f1)), $(cut -c1-16 "$PAYLOAD.sha256")..."
-echo "update channel: build/latest names $VERSION"
+echo "update channel: $OUT/latest names $VERSION"
