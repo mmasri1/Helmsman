@@ -1,17 +1,27 @@
 #!/usr/bin/env bash
 # Build a minimal Debian (trixie) rootfs into build/rootfs with debootstrap.
+# KERNEL=cloud (default) is Debian's kernel for virtual machines: small, but without USB and most
+# physical NICs and disk controllers. KERNEL=generic has the drivers of physical machines.
+# OUT is the build directory, so both kinds can be kept: OUT=build/metal KERNEL=generic ...
 set -euo pipefail
 export PATH="$PATH:/usr/sbin:/sbin"
 cd "$(dirname "$0")/.."
 
-ROOTFS=build/rootfs
+OUT=${OUT:-build}
+ROOTFS=$OUT/rootfs
 SUITE=${SUITE:-trixie}
 MIRROR=${MIRROR:-http://deb.debian.org/debian}
 # Init is s6 (Milestone 2): no systemd-sysv; init and services come from overlay/.
-INCLUDE=linux-image-cloud-amd64,s6,execline,busybox-static,isc-dhcp-client,iproute2,e2fsprogs,initramfs-tools
+case ${KERNEL:-cloud} in
+  cloud)   KERNEL_PKG=linux-image-cloud-amd64 ;;
+  generic) KERNEL_PKG=linux-image-amd64 ;;
+  *) echo "KERNEL must be cloud or generic, not '$KERNEL'" >&2; exit 1 ;;
+esac
+# fdisk has sfdisk, for helmsman-disk.
+INCLUDE=$KERNEL_PKG,fdisk,s6,execline,busybox-static,isc-dhcp-client,iproute2,e2fsprogs,initramfs-tools
 
 sudo rm -rf "$ROOTFS"
-mkdir -p build
+mkdir -p "$OUT"
 sudo debootstrap --variant=minbase --include="$INCLUDE" "$SUITE" "$ROOTFS" "$MIRROR"
 
 # Basic config
