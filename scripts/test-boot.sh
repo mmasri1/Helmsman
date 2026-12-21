@@ -2,15 +2,22 @@
 # Acceptance: boot headless; expect a shell prompt, s6 as PID 1 (no systemd),
 # a read-only root with /var on the data partition, state that survives a reboot,
 # and a clean poweroff that makes QEMU exit. TIMEOUT is per phase (seconds).
+# FIRMWARE=uefi does the same through UEFI. It runs on a copy of the image, on a larger disk
+# that /var must grow into, so the BIOS and UEFI runs can go side by side.
 cd "$(dirname "$0")/.."
 TIMEOUT=${TIMEOUT:-420}
-LOG=build/boot.log
-FIFO=build/stdin.fifo
+FIRMWARE=${FIRMWARE:-bios}   # or uefi
+export FIRMWARE
+LOG=build/boot-$FIRMWARE.log
+FIFO=build/stdin-$FIRMWARE.fifo
+TESTIMG=build/boot-test-$FIRMWARE.img
+cp --sparse=always "${IMG:-build/helmsman.img}" "$TESTIMG" || exit 1
+truncate -s 6G "$TESTIMG"
 rm -f "$FIFO"; mkfifo "$FIFO"; : > "$LOG"
-scripts/run-qemu.sh < "$FIFO" > "$LOG" 2>&1 &
+IMG=$TESTIMG scripts/run-qemu.sh < "$FIFO" > "$LOG" 2>&1 &
 QPID=$!
 exec 3> "$FIFO"
-trap 'kill $QPID 2>/dev/null; rm -f "$FIFO"' EXIT
+trap 'kill $QPID 2>/dev/null; rm -f "$FIFO" "$TESTIMG"' EXIT
 
 fail() { echo "FAIL: $1"; tail -25 "$LOG"; exit 1; }
 wait_for() { # pattern, label
@@ -36,6 +43,8 @@ wait_for 'root@helmsman' "shell prompt"
 echo 'echo INIT=$(tr "\0" " " </proc/1/cmdline); echo SYSTEMD=$(test -e /run/systemd && echo yes || echo no)' >&3
 wait_for 'INIT=.*s6-svscan' "PID 1 is s6-svscan"
 wait_for 'SYSTEMD=no' "no systemd"
+echo 'echo FW_$([ -d /sys/firmware/efi ] && echo uefi || echo bios)_' >&3
+wait_for "FW_${FIRMWARE}_" "booted through $FIRMWARE"
 # Milestone 3: kernel prerequisites, then containerd and kubelet up and answering.
 # (Result markers are built with $(...) so the tty echo of the typed command can't match.)
 echo helmsman-kernel-check >&3
@@ -56,6 +65,8 @@ echo 'echo RO_$(touch /etc/.probe 2>/dev/null && echo writable || echo readonly)
 wait_for 'RO_readonly_ro' "root filesystem is mounted read-only"
 echo 'echo VAR_$(awk '"'"'$2=="/var"{split($4,a,",");print $1"_"a[1]}'"'"' /proc/mounts)_$(blkid -L helmsman-data)' >&3
 wait_for 'VAR_/dev/vda4_rw_/dev/vda4' "/var is the helmsman-data partition, read-write"
+echo 'echo GROW_$(df --output=size -m /var | tail -1 | awk "{print (\$1 > 3000)}")_$(helmsman-disk status | grep ^UNUSED=)_' >&3
+wait_for 'GROW_1_UNUSED=0 MiB_' "/var grew into the larger disk"
 echo 'echo SLOT_$(grep -o "helmsman\.slot=[ab]" /proc/cmdline)_$(awk '"'"'$2=="/"{print $1}'"'"' /proc/mounts | tail -1)_$(cat /etc/helmsman-release | sed -n "s/^NAME=//p")' >&3
 wait_for 'SLOT_helmsman.slot=a_/dev/vda2_Helmsman' "booted slot A (vda2) through the A/B boot loader"
 echo 'echo RESOLV_$(readlink /etc/resolv.conf)_$(grep -c nameserver /run/resolv.conf)' >&3

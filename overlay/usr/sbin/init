@@ -16,7 +16,7 @@ mount -t tmpfs -o mode=1777 tmpfs /tmp
 
 # Mutable state lives on the helmsman-data partition at /var. Check it first;
 # fsck exit codes 0/1 mean clean or fixed, anything else is worth shouting about.
-data=$(blkid -L helmsman-data)
+data=$(helmsman-disk data)
 if [ -n "$data" ]; then
   fsck.ext4 -p "$data"; rc=$?
   echo $rc > /run/helmsman-fsck-var   # 0 = clean, i.e. the last shutdown unmounted /var
@@ -26,6 +26,9 @@ else
   echo "helmsman: no helmsman-data partition; /var is a tmpfs, nothing will persist" >&2
   mount -t tmpfs -o mode=0755 tmpfs /var
 fi
+
+# The image is smaller than most disks: /var takes the rest of this one (GROW_DATA=no: it does not).
+[ -z "$data" ] || helmsman-disk grow || echo "helmsman: /var keeps its size" >&2
 
 # Kubernetes node prerequisites (proven by helmsman-kernel-check).
 modprobe overlay
