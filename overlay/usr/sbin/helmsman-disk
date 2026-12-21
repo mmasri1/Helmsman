@@ -1,13 +1,22 @@
 #!/bin/sh
-# helmsman-disk: the disk this machine runs from.
+# helmsman-disk: the disk this machine runs from, and installing onto another one.
 #
 #   helmsman-disk status                 # the disk we booted from, the data partition, unused space
+#   helmsman-disk list                   # disks this machine could be installed on
+#   helmsman-disk install DISK [--set KEY=VALUE]... [--yes]   # erase DISK and put this OS on it
 #   helmsman-disk grow                   # run at boot: the data partition takes the free space after it
 #   helmsman-disk data                   # run at boot: print the data partition to mount on /var
 #
 # An image is a few GiB; the disk it is written to is larger. grow extends the data partition
 # (p4, the last one) and its filesystem to the end of the disk, while /var is in use. It also
 # picks up a virtual disk that was enlarged. GROW_DATA=no (helmsman-config) leaves the disk alone.
+#
+# install is for physical machines: boot from a USB stick, then install onto the internal disk.
+# The disk gets the partitions of the one we booted from under new ids, GRUB for BIOS and UEFI,
+# the running OS in slot A, an empty slot B, and a new /var with this machine's settings: machine.conf,
+# join.env, registries.conf, update.conf and the SSH keys. --set changes settings of the
+# installed system (KEY=VALUE as in helmsman-config), so one stick does for many machines.
+# Images, pods, logs, the SSH host key and the kubelet's certificate are not copied.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -16,10 +25,11 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 R=${HELMSMAN_ROOT-}
 CONFIG=${HELMSMAN_CONFIG:-helmsman-config}
 MIN_FREE=131072      # sectors (64 MiB): less than this is not worth growing for
+MIN_DATA=2097152     # sectors (1 GiB): the smallest data partition install makes
 
 die() { echo "helmsman-disk: $*" >&2; exit 1; }
 say() { echo "helmsman-disk: $*"; }
-usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 sys() { cat "/sys/class/block/${1##*/}/$2" 2>/dev/null || echo "${3-}"; }
 part() { case $1 in *[0-9]) echo "${1}p$2" ;; *) echo "$1$2" ;; esac; }   # vda 4 -> vda4, nvme0n1 4 -> nvme0n1p4
@@ -37,8 +47,8 @@ boot_disk() {
   echo "/dev/${d##*/}"
 }
 
-# Two disks in one machine can both have a partition labelled helmsman-data: /var is the one on
-# the disk we booted from.
+# With an installed disk and a USB stick in one machine there are two partitions labelled
+# helmsman-data: /var is the one on the disk we booted from.
 cmd_data() {
   if d=$(boot_disk 2>/dev/null) && p=$(part "$d" 4) && [ "$(blkid -s LABEL -o value "$p" 2>/dev/null)" = helmsman-data ]; then
     echo "$p"
@@ -92,8 +102,168 @@ cmd_status() {
   echo "UNUSED=$(human "$(free_after "$d")")"
 }
 
+# Why DISK cannot be installed on; prints nothing when it can.
+unfit() {
+  n=${1##*/}; src=$2
+  [ -b "$1" ] && [ -d "/sys/class/block/$n" ] || { echo "not a disk"; return; }
+  [ ! -e "/sys/class/block/$n/partition" ] || { echo "a partition, not a whole disk"; return; }
+  [ "$1" != "$src" ] || { echo "the disk this system runs from"; return; }
+  [ "$(sys "$1" ro)" = 0 ] || { echo "read-only"; return; }
+  [ "$(sys "$1" queue/logical_block_size)" = "$(sys "$src" queue/logical_block_size)" ] \
+    || { echo "its sectors are $(sys "$1" queue/logical_block_size) bytes, the image's $(sys "$src" queue/logical_block_size)"; return; }
+  need=$(($(sys "$(part "$src" 4)" start) + MIN_DATA))
+  [ "$(sys "$1" size)" -ge "$need" ] || { echo "too small: $(human "$(sys "$1" size)"), needs $(human "$need")"; return; }
+  for q in "/sys/class/block/$n" "/sys/class/block/$n/$n"*; do
+    [ -d "$q" ] || continue
+    if awk -v d="/dev/${q##*/}" '$1 == d { f=1 } END { exit !f }' /proc/mounts /proc/swaps; then echo "/dev/${q##*/} is in use"; return; fi
+    for h in "$q"/holders/*; do [ ! -e "$h" ] || { echo "/dev/${q##*/} is in use by ${h##*/}"; return; }; done
+  done
+}
+
+cmd_list() {
+  src=$(boot_disk)
+  for q in /sys/class/block/*; do
+    n=${q##*/}
+    [ ! -e "$q/partition" ] && [ "$(sys "$n" size 0)" -gt 0 ] || continue
+    case $n in loop*|ram*|zram*|sr*|fd*|dm-*|md*) continue ;; esac
+    why=$(unfit "/dev/$n" "$src")
+    echo "/dev/$n  $(human "$(sys "$n" size)")  $(sys "$n" device/model - | sed 's/  *$//')  ${why:-ok}"
+  done
+}
+
+# Build hosts have udev, which makes the partition nodes a little later; nodes only have devtmpfs.
+settle() { udevadm settle --timeout=10 2>/dev/null || true; }
+
+T= MNT= STARTED=
+cleanup() {
+  rc=$?
+  [ -z "$MNT" ] || { umount "$MNT" 2>/dev/null || true; }
+  [ -z "$T" ] || rm -rf "$T"
+  [ -z "$STARTED" ] || [ $rc = 0 ] || echo "helmsman-disk: not finished: $STARTED does not hold a working system; run install again" >&2
+}
+
+cmd_install() {
+  dst= yes= host=
+  mkdir -p "$R/run"; T=$(mktemp -d "$R/run/helmsman-disk.XXXXXX"); trap cleanup EXIT
+  trap 'exit 1' INT TERM HUP
+  H=$R/var/lib/helmsman
+  [ ! -f "$H/machine.conf" ] || cp "$H/machine.conf" "$T/machine.conf"
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --set)
+        [ $# -ge 2 ] || die "--set needs KEY=VALUE"
+        echo "$2" >> "$T/set"; case $2 in HOSTNAME=*) host=1 ;; esac; shift 2 ;;
+      --yes) yes=1; shift ;;
+      -*) die "unknown argument: $1" ;;
+      *) [ -z "$dst" ] || die "only one DISK"; dst=$1; shift ;;
+    esac
+  done
+  [ -n "$dst" ] || usage
+  # All settings at once: some only make sense together. Refused here, before the disk is touched.
+  if [ -f "$T/set" ]; then
+    set --
+    while IFS= read -r l; do set -- "$@" "$l"; done < "$T/set"
+    HELMSMAN_MACHINE_CONF=$T/machine.conf $CONFIG set "$@" >/dev/null || die "nothing was written to $dst"
+  fi
+
+  dst=$(readlink -f "$dst") || die "no such disk"
+  src=$(boot_disk)
+  for n in 1 2 3 4 14 15; do
+    [ -b "$(part "$src" $n)" ] || die "$src has no partition $n: it was made from an image from before UEFI support. Install from a new image"
+  done
+  why=$(unfit "$dst" "$src")
+  [ -z "$why" ] || die "cannot install on $dst: $why"
+  exec 9> "$R/run/helmsman-update.lock"
+  flock -n 9 || die "helmsman-update is running"
+  root=$(awk '$2 == "/" { d=$1 } END { print d }' /proc/mounts)
+  [ -z "${HELMSMAN_BOOT_DISK-}" ] || root=$(part "$src" 2)
+
+  say "this erases $dst ($(human "$(sys "$dst" size)")$(sys "$dst" device/model | sed 's/ *$//; s/^\(.\)/, \1/')), which now holds:"
+  lsblk -no NAME,SIZE,FSTYPE,LABEL "$dst" | sed 's/^/  /'
+  if [ -z "$yes" ]; then
+    printf 'Type the name of the disk (%s) to go on: ' "${dst##*/}"
+    read -r a || a=
+    [ "$a" = "${dst##*/}" ] || [ "$a" = "$dst" ] || die "not confirmed; nothing was written"
+  fi
+
+  # The table of our own disk, with new ids and p4 up to the end of this one. Ids must differ:
+  # the kernel finds its root by them, and the stick may stay plugged in.
+  STARTED=$dst
+  say "partitioning $dst"
+  p=$(part "$src" ''); q=$(part "$dst" '')
+  { echo "label: gpt"; echo "first-lba: 2048"
+    sfdisk -d "$src" | grep -E "^${p}(1|2|3|4|14|15) :" \
+      | sed -e 's/, uuid=[^,]*//' -e "\|^${p}4 :|s/, size= *[0-9]*//" -e "s|^${p}|${q}|"
+  } > "$T/table"
+  wipefs -aq "$dst"
+  sfdisk -q --wipe always --wipe-partitions always "$dst" < "$T/table" >/dev/null || die "cannot partition $dst"
+  settle
+  for n in 1 2 3 4 14 15; do
+    [ -b "$(part "$dst" $n)" ] || die "partition $n of $dst did not appear"
+  done
+
+  # The root is mounted read-only, so a copy of its blocks is consistent.
+  a=$(part "$dst" 2); bytes=$(fs_bytes "$root")
+  say "copying the OS to $a ($(human $((bytes / 512))))"
+  dd if="$root" of="$a" bs=4M count="$bytes" iflag=count_bytes conv=fsync status=none || die "write to $a failed"
+  blockdev --flushbufs "$a"
+  cmp -n "$bytes" "$root" "$a" || die "$a does not read back what was written: is the disk failing?"
+  e2fsck -fy "$a" >/dev/null 2>&1 || [ $? -le 1 ] || die "$a fails fsck after writing"
+  resize2fs "$a" >/dev/null 2>&1 || die "cannot grow the filesystem on $a"
+  e2label "$a" helmsman-root-a
+  tune2fs -U random "$a" >/dev/null
+  mkfs.ext4 -q -F -L helmsman-root-b "$(part "$dst" 3)"
+
+  say "making /var on $(part "$dst" 4)"
+  mkfs.ext4 -q -F -L helmsman-data "$(part "$dst" 4)"
+  mkdir "$T/mnt"; MNT=$T/mnt
+  mount -t ext4 "$(part "$dst" 4)" "$MNT"
+  # The directories the image came with, and nothing this boot added to them.
+  set --
+  for d in "$R"/var/lib/*; do
+    case ${d##*/} in
+      apt|dpkg|misc|pam|private|shells.state|systemd|ucf) ;;
+      chrony|dhcp) set -- "$@" "--exclude=./lib/${d##*/}/*" ;;
+      *) set -- "$@" "--exclude=./lib/${d##*/}" ;;
+    esac
+  done
+  { tar -C "$R/var" --one-file-system "$@" --exclude=./log/helmsman --exclude=./log/pods --exclude=./log/containers \
+      --exclude='./tmp/*' --exclude=./lost+found -cf - . || touch "$T/tar.failed"; } | tar -C "$MNT" -xpf - || die "cannot write /var"
+  [ ! -f "$T/tar.failed" ] || die "cannot read /var"
+  find "$MNT/log" -type f -exec rm {} +
+  mkdir -p "$MNT/lib/helmsman"
+  kept=
+  if [ -f "$T/machine.conf" ]; then install -m 0644 "$T/machine.conf" "$MNT/lib/helmsman/machine.conf"; kept="$kept machine.conf"; fi
+  for f in join.env registries.conf update.conf ssh/authorized_keys; do
+    [ -f "$H/$f" ] || continue
+    [ "${f%/*}" = "$f" ] || install -d -m 0700 "$MNT/lib/helmsman/${f%/*}"
+    cp -p "$H/$f" "$MNT/lib/helmsman/$f"; kept="$kept $f"
+  done
+  # A node name from an earlier join would win over the new host name.
+  [ -z "$host" ] || [ ! -f "$MNT/lib/helmsman/join.env" ] || sed -i '/^NODE_NAME=/d' "$MNT/lib/helmsman/join.env"
+  umount "$MNT"
+  say "settings copied:${kept:- none}"
+
+  # GRUB last: until here nothing boots from this disk. Its files need no change, as they go
+  # by the disk they were loaded from; only the slot is ours to set.
+  say "installing GRUB for BIOS and UEFI"
+  b=$(part "$dst" 1)
+  dd if="$(part "$src" 1)" of="$b" bs=1M conv=fsync status=none
+  e2fsck -fy "$b" >/dev/null 2>&1 || [ $? -le 1 ] || die "$b fails fsck after writing"
+  tune2fs -U random "$b" >/dev/null
+  mount -t ext2 "$b" "$MNT"
+  grub-editenv "$MNT/grub/grubenv" set slot=a try_slot=
+  umount "$MNT"
+  for n in 14 15; do dd if="$(part "$src" $n)" of="$(part "$dst" $n)" bs=1M conv=fsync status=none; done
+  dd if="$src" of="$dst" bs=440 count=1 conv=notrunc,fsync status=none   # boot code only, not the table
+  sync; blockdev --flushbufs "$dst"
+  STARTED=
+  say "$dst is ready. Power off, take out the disk this system runs from, and boot from $dst"
+}
+
 cmd=${1-}; [ $# -gt 0 ] && shift
 case $cmd in
-  status|grow|data) [ $# -eq 0 ] || usage; cmd_$cmd ;;
+  status|list|grow|data) [ $# -eq 0 ] || usage; cmd_$cmd ;;
+  install) cmd_install "$@" ;;
   *) usage ;;
 esac
