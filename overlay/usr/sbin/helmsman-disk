@@ -1,0 +1,99 @@
+#!/bin/sh
+# helmsman-disk: the disk this machine runs from.
+#
+#   helmsman-disk status                 # the disk we booted from, the data partition, unused space
+#   helmsman-disk grow                   # run at boot: the data partition takes the free space after it
+#   helmsman-disk data                   # run at boot: print the data partition to mount on /var
+#
+# An image is a few GiB; the disk it is written to is larger. grow extends the data partition
+# (p4, the last one) and its filesystem to the end of the disk, while /var is in use. It also
+# picks up a virtual disk that was enlarged. GROW_DATA=no (helmsman-config) leaves the disk alone.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# Test hooks: HELMSMAN_ROOT prefixes state paths; HELMSMAN_BOOT_DISK stands in for the disk
+# found through root=PARTUUID= on the kernel command line.
+R=${HELMSMAN_ROOT-}
+CONFIG=${HELMSMAN_CONFIG:-helmsman-config}
+MIN_FREE=131072      # sectors (64 MiB): less than this is not worth growing for
+
+die() { echo "helmsman-disk: $*" >&2; exit 1; }
+say() { echo "helmsman-disk: $*"; }
+usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+sys() { cat "/sys/class/block/${1##*/}/$2" 2>/dev/null || echo "${3-}"; }
+part() { case $1 in *[0-9]) echo "${1}p$2" ;; *) echo "$1$2" ;; esac; }   # vda 4 -> vda4, nvme0n1 4 -> nvme0n1p4
+human() { awk -v s="$1" 'BEGIN { m = s / 2048; if (m < 1024) printf "%d MiB", m; else printf "%.1f GiB", m / 1024 }'; }
+fs_bytes() { dumpe2fs -h "$1" 2>/dev/null | awk -F: '/^Block count/{c=$2} /^Block size/{s=$2} END{printf "%.0f", c*s}'; }
+
+boot_disk() {
+  [ -z "${HELMSMAN_BOOT_DISK-}" ] || { echo "$HELMSMAN_BOOT_DISK"; return; }
+  pu=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^root=PARTUUID=//p' | tail -1)
+  [ -n "$pu" ] || die "no root=PARTUUID= on the kernel command line"
+  dev=$(blkid -o device -t "PARTUUID=$pu" | head -1)
+  [ -n "$dev" ] || die "cannot find the root partition PARTUUID=$pu"
+  # /sys/class/block/vda2 -> .../vda/vda2
+  d=$(readlink -f "/sys/class/block/${dev##*/}"); d=${d%/*}
+  echo "/dev/${d##*/}"
+}
+
+# Two disks in one machine can both have a partition labelled helmsman-data: /var is the one on
+# the disk we booted from.
+cmd_data() {
+  if d=$(boot_disk 2>/dev/null) && p=$(part "$d" 4) && [ "$(blkid -s LABEL -o value "$p" 2>/dev/null)" = helmsman-data ]; then
+    echo "$p"
+  else
+    blkid -L helmsman-data
+  fi
+}
+
+# free_after DISK: sectors after p4 that it could take; 0 when another partition follows it.
+free_after() {
+  p4=$(part "$1" 4); n=${1##*/}
+  start=$(sys "$p4" start) len=$(sys "$p4" size)
+  [ -n "$start" ] || die "$1 has no partition 4"
+  end=$((start + len)); last=$(($(sys "$1" size) - 34))   # GPT keeps a copy of itself in the last 33
+  [ "$(blkid -s PTTYPE -o value "$1")" = gpt ] || [ "$last" -le 4294967295 ] || last=4294967295   # MBR stops at 2 TiB
+  for q in /sys/class/block/"$n"/"$n"*; do
+    [ -f "$q/start" ] || continue
+    [ "$(cat "$q/start")" -lt "$end" ] || { echo 0; return; }
+  done
+  if [ "$last" -gt "$end" ]; then echo $((last - end)); else echo 0; fi
+}
+
+cmd_grow() {
+  [ "$($CONFIG get GROW_DATA 2>/dev/null || true)" != no ] || return 0
+  d=$(boot_disk); p4=$(part "$d" 4)
+  [ "$(blkid -s LABEL -o value "$p4")" = helmsman-data ] || die "$p4 is not the data partition"
+  grep -q "^$p4 " /proc/mounts || die "$p4 is not mounted"
+  free=$(free_after "$d")
+  if [ "$free" -ge "$MIN_FREE" ]; then
+    # Only the end of p4 moves. The kernel learns about it from partx, as the disk is in use.
+    out=$(echo ',+' | sfdisk -q --no-reread --no-tell-kernel --wipe never --wipe-partitions never -N 4 "$d" 2>&1) \
+      || die "cannot extend $p4: $out"
+    partx -u --nr 4 "$d" || die "the kernel did not take the new size of $p4; it applies after a reboot"
+    say "$p4 extended by $(human "$free")"
+  fi
+  # Checked on its own: a power cut may have come between the partition and the filesystem.
+  have=$(fs_bytes "$p4"); size=$(sys "$p4" size)
+  if [ $((size - have / 512)) -ge "$MIN_FREE" ]; then
+    out=$(resize2fs "$p4" 2>&1) || die "cannot grow the filesystem on $p4: $out"
+    say "/var grew from $(human $((have / 512))) to $(human "$size")"
+  fi
+}
+
+cmd_status() {
+  d=$(boot_disk); p4=$(part "$d" 4)
+  echo "DISK=$d"
+  echo "SIZE=$(human "$(sys "$d" size)")"
+  echo "TABLE=$(blkid -s PTTYPE -o value "$d")"
+  echo "FIRMWARE=$([ -d /sys/firmware/efi ] && echo uefi || echo bios)"
+  echo "DATA=$p4 $(human "$(sys "$p4" size)")"
+  echo "UNUSED=$(human "$(free_after "$d")")"
+}
+
+cmd=${1-}; [ $# -gt 0 ] && shift
+case $cmd in
+  status|grow|data) [ $# -eq 0 ] || usage; cmd_$cmd ;;
+  *) usage ;;
+esac

@@ -45,11 +45,13 @@ expect_fail "LOG_MAX_MB of 0 refused" "from 1 to 1024" set LOG_MAX_MB=0
 expect_fail "LOG_MAX_MB over 1024 refused" "from 1 to 1024" set LOG_MAX_MB=2048
 expect_fail "DRAIN_TIMEOUT under 10 seconds refused" "0 (do not drain) or a number of seconds from 10 to 3600" set DRAIN_TIMEOUT=5
 expect_fail "DRAIN_TIMEOUT over an hour refused" "from 10 to 3600" set DRAIN_TIMEOUT=3601
+expect_fail "GROW_DATA other than yes or no refused" "must be yes or no" set GROW_DATA=0
 expect_fail "unknown key refused" "unknown setting FOO" set FOO=1
 expect_fail "set without = refused" "expected KEY=VALUE" set HOSTNAME
 expect_fail "unsetting ADDRESS while GATEWAY is set refused" "GATEWAY: needs ADDRESS" unset ADDRESS
 check "LOG_MAX_MB is saved" 'cfg set LOG_MAX_MB=64 && [ "$(get LOG_MAX_MB)" = 64 ] && cfg unset LOG_MAX_MB && [ -z "$(get LOG_MAX_MB)" ]'
 check "DRAIN_TIMEOUT is saved, and 0 turns draining off" 'cfg set DRAIN_TIMEOUT=900 && [ "$(get DRAIN_TIMEOUT)" = 900 ] && cfg set DRAIN_TIMEOUT=0 && [ "$(get DRAIN_TIMEOUT)" = 0 ] && cfg unset DRAIN_TIMEOUT && [ -z "$(get DRAIN_TIMEOUT)" ]'
+check "GROW_DATA is saved" 'cfg set GROW_DATA=no && [ "$(get GROW_DATA)" = no ] && cfg unset GROW_DATA && [ -z "$(get GROW_DATA)" ]'
 check "machine.conf untouched by refused changes" 'cmp -s "$CONF" "$T/before"'
 check "unset removes keys" 'cfg unset ADDRESS GATEWAY DNS && [ -z "$(get ADDRESS)$(get DNS)" ] && [ "$(get HOSTNAME)" = node-8 ]'
 

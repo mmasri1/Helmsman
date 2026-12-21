@@ -28,6 +28,7 @@
 #   UPDATE_INTERVAL=360                   minutes between channel checks (default 360)
 #   UPDATE_WINDOW=02:00-05:00             UTC hours in which an update may install and reboot (default any)
 #   DRAIN_TIMEOUT=300                     seconds pods get to move away before an update reboots; 0 = do not drain
+#   GROW_DATA=no                          leave free disk space alone at boot (default: /var takes it)
 #
 # SSH keys are /var/lib/helmsman/ssh/authorized_keys: plain public keys (no options), root logins only.
 set -eu
@@ -36,7 +37,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # HELMSMAN_ROOT prefixes every path (tests run this on the build host).
 R=${HELMSMAN_ROOT-}
 CONF=${HELMSMAN_MACHINE_CONF:-$R/var/lib/helmsman/machine.conf}
-KEYS="HOSTNAME INTERFACE ADDRESS GATEWAY DNS NTP NODE_LABELS NODE_TAINTS LOG_MAX_MB SSH_PORT WATCHDOG_TIMEOUT UPDATE_CHANNEL UPDATE_INTERVAL UPDATE_WINDOW DRAIN_TIMEOUT"
+KEYS="HOSTNAME INTERFACE ADDRESS GATEWAY DNS NTP NODE_LABELS NODE_TAINTS LOG_MAX_MB SSH_PORT WATCHDOG_TIMEOUT UPDATE_CHANNEL UPDATE_INTERVAL UPDATE_WINDOW DRAIN_TIMEOUT GROW_DATA"
 SSH_KEYS=${HELMSMAN_SSH_KEYS:-$R/var/lib/helmsman/ssh/authorized_keys}
 
 die() { echo "helmsman-config: $*" >&2; exit 1; }
@@ -105,6 +106,8 @@ valid() {
     DRAIN_TIMEOUT)
       { [ "$v" = 0 ] || { echo "$v" | grep -Eq '^[1-9][0-9]{1,3}$' && [ "$v" -le 3600 ]; }; } \
         || { echo "must be 0 (do not drain) or a number of seconds from 10 to 3600"; return 1; } ;;
+    GROW_DATA)
+      case $v in yes|no) ;; *) echo "must be yes or no"; return 1 ;; esac ;;
     *) echo "unknown setting"; return 1 ;;
   esac
 }
