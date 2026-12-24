@@ -132,6 +132,9 @@ for k in "${update_keys[@]}"; do
   key_ids="$key_ids $(scripts/sign-update.sh keyid "$k")"
 done
 [ -z "$key_ids" ] || echo "update keys:$key_ids: this image only installs updates signed by one of them"
+# What a factory reset puts back (helmsman-reset): /var as built, before this image's own settings.
+sudo install -d -m 0755 -o 0 -g 0 "$MNT/usr/lib/helmsman"
+sudo tar -C "$ROOTFS/var" --numeric-owner -czf "$MNT/usr/lib/helmsman/var.tar.gz" .
 if [ -n "$JOIN_ENV" ]; then
   sudo install -d -m 0755 "$MNT/var/lib/helmsman"
   sudo install -m 0600 -o 0 -g 0 "$JOIN_ENV" "$MNT/var/lib/helmsman/join.env"
