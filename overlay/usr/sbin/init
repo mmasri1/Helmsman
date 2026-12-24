@@ -30,6 +30,9 @@ fi
 # The image is smaller than most disks: /var takes the rest of this one (GROW_DATA=no: it does not).
 [ -z "$data" ] || helmsman-disk grow || echo "helmsman: /var keeps its size" >&2
 
+# A reset asked for before the reboot, now that nothing uses /var yet.
+[ -z "$data" ] || helmsman-reset apply || echo "helmsman: the reset did not finish" >&2
+
 # Kubernetes node prerequisites (proven by helmsman-kernel-check).
 modprobe overlay
 modprobe br_netfilter

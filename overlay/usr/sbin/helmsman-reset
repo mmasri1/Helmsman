@@ -1,0 +1,162 @@
+#!/bin/sh
+# helmsman-reset: take this node out of its cluster, or make the machine as new.
+#
+#   helmsman-reset cluster [--force] [--yes]   # drain, reboot, and forget the cluster; settings stay
+#   helmsman-reset factory [--keep-settings] [--force] [--yes]   # the same, and erase all of /var
+#   helmsman-reset apply                       # run at boot: do the reset that was asked for
+#
+# `cluster` removes the kubelet's state and certificates, join.env, what the network add-on
+# installed, and all containers, images and pod logs. The machine settings, SSH keys, registry
+# settings, service logs, and what pods wrote elsewhere on the host stay.
+# `factory` erases everything on /var, also what pods wrote there through hostPath volumes, and
+# puts back the /var the OS was built with. --keep-settings keeps machine.conf, the SSH keys and
+# host keys, registries.conf, update.conf and the list of failed updates, but never the cluster.
+#
+# The files go at the next boot, before any service or pod uses them. The request is the file
+# /var/lib/helmsman/reset; it is removed last, so a reset cut short by a power loss starts again.
+# Files are deleted, not overwritten: on a disk that leaves your hands, erase the whole disk.
+#
+# The pods are drained first (helmsman-drain); --force resets even if that fails, for example
+# because the cluster is gone. A node may not delete itself from the API server: that is left
+# to a cluster admin, and the command to run is printed.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# Test hooks: HELMSMAN_ROOT prefixes every path; the others stand in for what they name.
+R=${HELMSMAN_ROOT-}
+H=$R/var/lib/helmsman
+REQUEST=$H/reset
+LOG=$R/var/log/helmsman-reset.log
+PRISTINE=$R/usr/lib/helmsman/var.tar.gz
+KUBECONFIG=$R/var/lib/kubelet/kubeconfig
+REBOOT=${HELMSMAN_REBOOT:-reboot}
+DRAIN=${HELMSMAN_DRAIN:-helmsman-drain}
+UPDATE=${HELMSMAN_UPDATE:-helmsman-update}
+
+die() { echo "helmsman-reset: $*" >&2; exit 1; }
+say() { echo "helmsman-reset: $*"; }
+usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+node_name() { # from the client certificate, as helmsman-drain does
+  c=$(sed -n 's/^ *client-certificate: *//p' "$KUBECONFIG" 2>/dev/null | head -1 | tr -d "\"'")
+  [ -r "$c" ] || return 0
+  openssl x509 -noout -subject -nameopt multiline -in "$c" 2>/dev/null | sed -n 's/^ *commonName *= system:node://p'
+}
+
+cmd_request() { # cluster|factory [options]
+  what=$1 keep= force= yes=; shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --keep-settings) [ "$what" = factory ] || die "--keep-settings is for factory; cluster always keeps them"; keep=1 ;;
+      --force) force=1 ;;
+      --yes) yes=1 ;;
+      *) die "unknown argument: $1" ;;
+    esac
+    shift
+  done
+  if [ "$what" = factory ]; then
+    gzip -t "$PRISTINE" 2>/dev/null || die "$PRISTINE is missing or damaged: this OS cannot restore /var"
+  fi
+  # Held until the reboot, so that no update switches the slot under us.
+  mkdir -p "$R/run"
+  exec 9> "$R/run/helmsman-update.lock"
+  flock -n 9 || die "helmsman-update is running"
+  # The next boot does the work, so it has to be this OS: another version may not know how.
+  st=$($UPDATE status) || die "cannot tell which OS boots next"
+  booted=$(echo "$st" | sed -n 's/^BOOTED=//p') next=$(echo "$st" | sed -n 's/^NEXT=//p')
+  if [ "$(echo "$st" | sed -n 's/^TRIAL=//p')" != no ]; then
+    die "this boot is a trial of slot $booted: wait until it is kept (helmsman-update status)"
+  fi
+  [ "$booted" = "$next" ] || die "an update waits in slot $next: reboot into it first"
+
+  node=$(node_name)
+  if [ "$what" = cluster ]; then
+    say "this removes the cluster's state, and all containers and images, from this machine"
+  elif [ -n "$keep" ]; then
+    say "this erases everything on /var but the machine, SSH, registry and update settings"
+  else
+    say "this erases everything on /var, also the network settings and SSH keys: the machine comes back with DHCP and no SSH"
+  fi
+  if [ -z "$yes" ]; then
+    h=$(cat "$R/run/helmsman/hostname" 2>/dev/null || hostname)
+    printf 'Type the host name of this machine (%s) to go on: ' "$h"
+    read -r a || a=
+    [ "$a" = "$h" ] || die "not confirmed; nothing was changed"
+  fi
+
+  # Not --until-boot: the node does not come back, so it stays cordoned.
+  if ! $DRAIN drain; then
+    [ -n "$force" ] || die "the pods could not be moved away: not resetting (--force resets anyway; helmsman-drain uncordon takes pods again)"
+    say "resetting anyway (--force)"
+  fi
+  [ -z "$node" ] || say "afterwards, remove the node from the cluster: kubectl delete node $node"
+  mkdir -p "$H"
+  echo "$what${keep:+ keep-settings}" > "$REQUEST.new"
+  sync "$REQUEST.new"; mv "$REQUEST.new" "$REQUEST"
+  say "$what reset at the next boot; rebooting"
+  sync; $REBOOT
+}
+
+FAILED=
+remove() { # PATH...: a file made immutable (chattr +i) must not survive a reset either
+  for p in "$@"; do
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    rm -rf --one-file-system "$p" 2>/dev/null && continue
+    chattr -R -f -i -a "$p" 2>/dev/null || true
+    rm -rf --one-file-system "$p" || FAILED="$FAILED ${p#"$R"}"
+  done
+}
+# Remove what is in DIR, except the entries named.
+empty_but() { # DIR NAME...
+  dir=$1; shift
+  for f in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    stays=
+    for n in "$@"; do [ "${f##*/}" != "$n" ] || stays=1; done
+    [ -n "$stays" ] || remove "$f"
+  done
+}
+
+cmd_apply() {
+  [ -f "$REQUEST" ] || return 0
+  read -r what opt < "$REQUEST" || true
+  case "$what $opt" in
+    "cluster "|"factory "|"factory keep-settings") ;;
+    *) rm -f "$REQUEST"; die "ignored a request that is not one: $what $opt" ;;
+  esac
+  if [ "$what" = factory ] && ! gzip -t "$PRISTINE" 2>/dev/null; then
+    rm -f "$REQUEST"; die "$PRISTINE is missing or damaged: nothing was erased"
+  fi
+  say "$what reset${opt:+ ($opt)}"
+  # What would join the cluster again goes first, in both kinds.
+  remove "$H/join.env" "$R/var/lib/kubelet"
+  if [ "$what" = cluster ]; then
+    remove "$H/pki" "$H/kubelet.conf.d" "$H/cni" "$H/drain.cordoned" "$R/var/lib/containerd" "$R/var/lib/cni" \
+      "$R/var/log/pods" "$R/var/log/containers"
+    mkdir -p "$R/var/lib/kubelet"
+  else
+    if [ -n "$opt" ]; then
+      empty_but "$H" reset machine.conf ssh registries.conf update.conf update
+      [ ! -d "$H/update" ] || empty_but "$H/update" failed
+    else
+      empty_but "$H" reset
+    fi
+    empty_but "$R/var/lib" helmsman
+    empty_but "$R/var" lib lost+found
+    tar -C "$R/var" --numeric-owner -xpzf "$PRISTINE" || FAILED="$FAILED (restoring /var)"
+  fi
+  sync
+  mkdir -p "${LOG%/*}"
+  if [ -n "$FAILED" ]; then result="could not remove$FAILED"; else result=done; fi
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $what reset${opt:+ ($opt)}: $result" >> "$LOG"
+  # Also when something is left: another try at a later boot would take what is new by then.
+  rm -f "$REQUEST"; sync
+  [ -z "$FAILED" ] || die "could not remove$FAILED"
+  say "$what reset done"
+}
+
+cmd=${1-}; [ $# -gt 0 ] && shift
+case $cmd in
+  cluster|factory) cmd_request "$cmd" "$@" ;;
+  apply) [ $# -eq 0 ] || usage; cmd_apply ;;
+  *) usage ;;
+esac
