@@ -12,6 +12,7 @@ A tiny, read-only Debian-based OS whose only job is to run Kubernetes pods.
 - Drain before reboot: pods move to other nodes before an update restarts theirs, within their PodDisruptionBudgets
 - Private registries: mirrors, private CAs and logins, so a node can run without Internet access
 - Boots on BIOS and UEFI, fills the disk it is on, and installs itself from a USB stick
+- Resets: take a node out of its cluster, or make the machine as new, with one command
 - One image for every machine: per-machine settings are kept on `/var`
 - Rotated service logs, key-only SSH, and a watchdog that resets a hung node
 
@@ -24,7 +25,7 @@ scripts/run-qemu.sh       # boot it on the serial console (root, no password)
 FIRMWARE=uefi scripts/run-qemu.sh   # the same through UEFI
 ```
 
-Tests are the `scripts/test-*.sh` scripts. The `*-boot.sh` ones boot QEMU and take several minutes. The `test-drain*.sh` ones run a real Kubernetes control plane on the build host, downloaded on first use. `test-disk.sh` works on loop devices and needs sudo. `test-registry-pull.sh` runs the image's containerd on the build host and needs sudo.
+Tests are the `scripts/test-*.sh` scripts. The `*-boot.sh` ones boot QEMU and take several minutes. The `test-drain*.sh` ones and `test-reset-boot.sh` run a real Kubernetes control plane on the build host, downloaded on first use. `test-disk.sh` works on loop devices and needs sudo. `test-registry-pull.sh` runs the image's containerd on the build host and needs sudo.
 
 ## Physical machines
 The default image has Debian's cloud kernel, which is for virtual machines. For physical ones, build with the generic kernel and write the image to a USB stick:
@@ -102,6 +103,20 @@ Evictions honour PodDisruptionBudgets. If pods cannot leave within `DRAIN_TIMEOU
 `--no-drain` skips the drain. Static pods, DaemonSet pods and pods without a controller stay and come back with the node. `emptyDir` data is lost when a pod moves, as with any eviction. A plain `reboot` does not drain.
 
 The node uses its kubelet certificate for this, so there is nothing to set up, and it cannot evict pods on other nodes.
+
+## Leaving a cluster and factory reset
+```sh
+helmsman-reset cluster                    # leave the cluster; the machine's settings stay
+helmsman-reset factory                    # erase all of /var: the machine comes back as new
+helmsman-reset factory --keep-settings    # the same, but keep network, SSH, registry and update settings
+```
+Each asks for the machine's host name (skip that with `--yes`), drains the node and reboots. The files are removed during that boot, before anything uses them; a power cut only makes it start again. `--force` goes on when the pods cannot leave or the cluster no longer answers.
+
+`cluster` removes the credentials, `join.env`, network add-on files, containers, images and pod logs. It leaves files that pods wrote elsewhere through `hostPath` volumes; `factory` removes those too. Without `--keep-settings` the machine comes back with DHCP and no SSH, so only do that where you can reach its console.
+
+A node may not delete itself from the cluster, so do that before it joins again: `kubectl delete node NAME`. Settings [baked into the image](#settings-baked-into-an-image) do not come back. `/var/log/helmsman-reset.log` says what was done.
+
+Files are deleted, not overwritten. Before a disk leaves your hands, erase the whole disk.
 
 ## Private registries and mirrors
 ```sh
