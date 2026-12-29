@@ -4,6 +4,7 @@
 #   helmsman-doctor [check] [--problems]   # run every check; --problems leaves out what is fine
 #   helmsman-doctor report                 # check, and tell the cluster: the node's HelmsmanHealthy condition
 #   helmsman-doctor watch                  # run by the doctor service: report every DOCTOR_INTERVAL minutes
+#   helmsman-doctor bundle [FILE|-]        # logs, settings and state in one .tar.gz, to send to someone who helps
 #
 # One line per check: ok, warn (works, but look at it) or FAIL (the node cannot do its job), with
 # what to do under it. The exit status is 1 when a check failed, and 0 otherwise.
@@ -15,6 +16,11 @@
 # On a node that joined a cluster, the doctor service keeps the condition HelmsmanHealthy up to
 # date (kubectl describe node): False when a check failed, True with the reason Warnings or
 # AllChecksPassed otherwise. It is for people and alerts; Kubernetes itself does not act on it.
+#
+# A bundle holds no private keys, passwords or join tokens, and no logs of pods: what those print
+# is not ours to judge. It does show addresses, host names, and the names and images of the pods.
+# Without FILE it goes to /tmp, which is in memory and gone after a reboot; - writes it to stdout:
+#   ssh root@NODE helmsman-doctor bundle - > node.tar.gz
 set -u
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -29,7 +35,7 @@ REGISTRY=${HELMSMAN_REGISTRY:-helmsman-registry}
 WATCHDOG=${HELMSMAN_WATCHDOG:-helmsman-watchdog}
 
 die() { echo "helmsman-doctor: $*" >&2; exit 1; }
-usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # Checks print "LEVEL|NAME|WHAT|WHAT TO DO" lines.
 tell() { l=$1 n=$2 w=$3; shift 3; printf '%s|%s|%s|%s\n' "$l" "$n" "$(printf '%s' "$w" | tr '\n|' ' /')" "$*"; }
@@ -241,10 +247,86 @@ cmd_watch() {
   done
 }
 
+# Whatever a program logged by accident: bearer and join tokens, passwords in URLs, private keys.
+scrub() {
+  sed -E -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/d' \
+    -e 's/(^|[^a-z0-9.-])[a-z0-9]{6}\.[a-z0-9]{16}([^a-z0-9.-]|$)/\1REDACTED\2/g' \
+    -e 's#(://)[^/@[:space:]]*@#\1REDACTED@#g' \
+    -e 's/([Bb]earer )[^[:space:]"]+/\1REDACTED/g' \
+    -e 's/(([Tt]oken|TOKEN|[Pp]assword|PASSWORD|[Ss]ecret|SECRET)"?[=:] *"?)[^[:space:]",]+/\1REDACTED/g'
+}
+# put NAME COMMAND...: the command's output, errors included, as a file of the bundle.
+put() {
+  f=$B/$1; shift
+  mkdir -p "${f%/*}"
+  { timeout 120 "$@" 2>&1 || echo "(exit status $?: $*)"; } | scrub > "$f"
+}
+put_file() { [ ! -f "$2" ] || put "$1" tail -n 5000 "$2"; }
+
+cmd_bundle() {
+  [ $# -le 1 ] || usage
+  host=$(cat "$R/run/helmsman/hostname" 2>/dev/null || hostname)
+  name=helmsman-$host-$(date -u +%Y%m%dT%H%M%SZ)
+  out=${1:-/tmp/$name.tar.gz}
+  umask 077
+  T=$(mktemp -d) || die "cannot make a temporary directory"
+  trap 'rm -rf "$T"' EXIT
+  trap 'exit 1' INT TERM HUP
+  B=$T/$name
+  mkdir -p "$B"
+  echo "helmsman-doctor: collecting, this can take a minute" >&2
+
+  put doctor.txt sh "$0" check
+  put_file release "$R/etc/helmsman-release"
+  put system/uname uname -a
+  put system/uptime uptime
+  put system/memory cat "$R/proc/meminfo"
+  put system/cmdline cat "$R/proc/cmdline"
+  put system/modules cat "$R/proc/modules"
+  put system/mounts cat "$R/proc/mounts"
+  put system/space df -P
+  put system/inodes df -Pi
+  # Names only: arguments may hold secrets of pods.
+  put system/processes ps -eo pid,ppid,stat,etime,rss,comm
+  put network/addresses ip addr
+  put network/routes ip route
+  put network/links ip -s link
+  put network/listening ss -ltnu
+  put network/resolv.conf cat "$R/etc/resolv.conf"
+  put helmsman/settings $CONFIG show
+  put helmsman/ssh-keys $CONFIG ssh-key list
+  put helmsman/registries $REGISTRY list
+  put helmsman/disk helmsman-disk status
+  put helmsman/watchdog $WATCHDOG status
+  put helmsman/cluster $DRAIN status
+  put_file helmsman/join.env "$H/join.env"
+  # With the update lock held: status and a running update would unmount the boot partition under each other.
+  put helmsman/update flock -n "$R/run/helmsman-update.lock" helmsman-update status
+  put helmsman/update-keys helmsman-update keys
+  for d in "$SERVICES"/*/; do
+    [ ! -d "$d" ] || { d=${d%/}; echo "${d##*/}: $(s6-svstat "$d" 2>&1)"; }
+  done > "$B/services"
+  put containers/version ctr version
+  put containers/containers ctr -n k8s.io containers ls
+  put containers/tasks ctr -n k8s.io tasks ls
+  put containers/images ctr -n k8s.io images ls
+  put containers/cni ls -lR "$R/etc/cni/net.d" "$R/opt/cni/bin"
+  put logs/kernel dmesg
+  for d in "$R"/var/log/helmsman/*/; do
+    [ ! -d "$d" ] || { d=${d%/}; put "logs/${d##*/}" helmsman-logs "${d##*/}" -n 5000; }
+  done
+  for l in update reset shutdown; do put_file "logs/helmsman-$l" "$R/var/log/helmsman-$l.log"; done
+
+  if [ "$out" = - ]; then tar -C "$T" -czf - "$name" || die "cannot write the bundle"; return; fi
+  tar -C "$T" -czf "$out" "$name" || { rm -f "$out"; die "cannot write $out"; }
+  echo "helmsman-doctor: wrote $out ($(($(wc -c < "$out") / 1024)) KiB); look through it before you send it to anyone"
+}
+
 cmd=check
 case ${1-} in ''|--problems) ;; *) cmd=$1; shift ;; esac
 case $cmd in
   check) cmd_check "$@" ;;
+  bundle) cmd_bundle "$@" ;;
   report) [ $# -eq 0 ] || usage; cmd_report ;;
   watch) [ $# -eq 0 ] || usage; cmd_watch ;;
   *) usage ;;
