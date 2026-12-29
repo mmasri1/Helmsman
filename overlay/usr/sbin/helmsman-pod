@@ -1,0 +1,136 @@
+#!/bin/sh
+# helmsman-pod: pods that this node runs by itself, joined to a cluster or not.
+#
+#   helmsman-pod add FILE|-...           # run the pod in a manifest (YAML or JSON); the same name replaces it
+#   helmsman-pod remove NAME             # stop it, and do not start it again
+#   helmsman-pod show NAME               # its manifest
+#   helmsman-pod check FILE...           # look a manifest over without running it
+#
+# These are the kubelet's static pods: it runs every manifest in /var/lib/helmsman/pods, starts
+# them at boot without an API server, and stops a pod whose file goes away. Each file is one plain
+# Pod. It cannot refer to ConfigMaps, Secrets, service accounts or volume claims, which only
+# exist in a cluster. Without a cluster there is no pod network either, so there a pod has to use
+# the host's (hostNetwork: true).
+#
+# The check is a rough one, as nothing here reads YAML in full: it finds the pod's name and the
+# usual mistakes. The kubelet has the last word, in helmsman-logs kubelet.
+# Manifests may hold passwords (env), so they are readable by root only.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# HELMSMAN_ROOT prefixes every path (make-image.sh and tests run this on the build host).
+R=${HELMSMAN_ROOT-}
+DIR=$R/var/lib/helmsman/pods
+KUBELET=$R/var/lib/kubelet
+DRAIN=${HELMSMAN_DRAIN:-helmsman-drain}
+
+die() { echo "helmsman-pod: $*" >&2; exit 1; }
+note() { echo "helmsman-pod: $*" >&2; }
+usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+clustered() { [ -s "$KUBELET/kubeconfig" ]; }
+ours() { for f in "$DIR"/*; do [ ! -f "$f" ] || echo "$f"; done; }
+file_of() { # NAME -> its file
+  for e in yaml json; do [ ! -f "$DIR/$1.$e" ] || { echo "$DIR/$1.$e"; return 0; }; done
+  return 1
+}
+
+is_json() { [ "$(tr -d ' \t\r\n' < "$1" | head -c 1)" = '{' ]; }
+# A value of a YAML file in block style: `top KEY`, or `under KEY SUBKEY` one level below.
+top() { sed -n "s/^$2:[[:space:]]*//p" "$1" | head -1 | clean; }
+under() {
+  awk -v k="$2" -v s="$3" '
+    /^[[:space:]]*(#|$)/ { next }
+    /^[^[:space:]]/ { on = ($0 ~ "^" k ":[[:space:]]*(#.*)?$"); depth = 0; next }
+    on { match($0, /^ */); if (!depth) depth = RLENGTH
+         if (RLENGTH == depth && index(substr($0, depth + 1), s ":") == 1) { print substr($0, depth + length(s) + 2); exit } }' "$1" | clean
+}
+clean() { tr -d '\r' | sed -e 's/[[:space:]]#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e "s/^[\"']\(.*\)[\"']\$/\1/"; }
+
+# inspect FILE LABEL: set NAME and EXT, or say what is wrong and fail. Doubts are only notes.
+inspect() {
+  f=$1 l=$2 NAME= EXT=
+  [ -s "$f" ] || { note "$l: empty or not there"; return 1; }
+  if is_json "$f"; then
+    EXT=json
+    jq -e . "$f" >/dev/null 2>&1 || { note "$l: not valid JSON"; return 1; }
+    api=$(jq -r '.apiVersion // ""' "$f") kind=$(jq -r '.kind // ""' "$f")
+    NAME=$(jq -r '.metadata.name // ""' "$f") hostnet=$(jq -r '.spec.hostNetwork // false' "$f")
+    refs=$(jq -r '[.. | objects | keys[]] | unique[]' "$f")
+  else
+    EXT=yaml
+    # Documents that hold something: a leading or trailing --- is fine.
+    n=$(awk '/^---/ { if (some) n++; some = 0; next } /^[[:space:]]*(#|$)/ { next } { some = 1 } END { print n + some }' "$f")
+    [ "$n" = 1 ] || { note "$l: holds $n documents; the kubelet wants one pod per file"; return 1; }
+    ! grep -q "^$(printf '\t')" "$f" || { note "$l: indented with tabs, which YAML does not allow"; return 1; }
+    api=$(top "$f" apiVersion) kind=$(top "$f" kind) NAME=$(under "$f" metadata name) hostnet=$(under "$f" spec hostNetwork)
+    refs=$(sed -n 's/^[[:space:]-]*\([A-Za-z]*\):.*/\1/p' "$f" | sort -u)
+  fi
+  [ "$kind" = Pod ] || { note "$l: is a '${kind:-(no kind)}', not a Pod; there is no cluster to make pods from it"; return 1; }
+  [ "$api" = v1 ] || { note "$l: apiVersion must be v1, not '$api'"; return 1; }
+  { [ "$(printf '%s\n' "$NAME" | wc -l)" = 1 ] && [ ${#NAME} -le 200 ] \
+    && printf '%s\n' "$NAME" | grep -Eq '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'; } \
+    || { note "$l: cannot find a valid metadata.name (found '$NAME'); it has to be on a line of its own under metadata:"; return 1; }
+  for r in $refs; do
+    case $r in
+      configMap|configMapRef|configMapKeyRef|secret|secretRef|secretKeyRef|persistentVolumeClaim|serviceAccountName|serviceAccount|resourceClaims)
+        note "$l: warning: uses $r, which the kubelet refuses in a pod of its own" ;;
+    esac
+  done
+  [ "$hostnet" = true ] || clustered || note "$l: warning: without hostNetwork: true it only starts once this node is in a cluster with a network add-on"
+}
+
+cmd_check() {
+  [ $# -gt 0 ] || usage
+  rc=0 seen=' '
+  for a in "$@"; do
+    inspect "$a" "$a" || { rc=1; continue; }
+    case $seen in *" $NAME "*) note "$a: another file has a pod named $NAME too"; rc=1; continue ;; esac
+    seen="$seen$NAME "
+    echo "$a: ok, pod $NAME"
+  done
+  return $rc
+}
+
+T=
+cmd_add() {
+  [ $# -gt 0 ] || usage
+  umask 077
+  T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+  # All of them are looked at before the first one is put in place.
+  i=0
+  for a in "$@"; do
+    i=$((i + 1))
+    if [ "$a" = - ]; then cat > "$T/$i"; l=stdin
+    else [ -r "$a" ] || die "cannot read $a"; cat "$a" > "$T/$i"; l=$a; fi
+    inspect "$T/$i" "$l" || die "nothing was changed"
+    ! grep -qsF " $NAME " "$T/names" || die "two pods are named $NAME; nothing was changed"
+    echo "$i $NAME $EXT" >> "$T/names"
+  done
+  (umask 022; mkdir -p "$DIR"); chmod 0700 "$DIR"
+  while read -r i n ext; do
+    to=$n.$ext what=added
+    old=$(file_of "$n") && what=replaced || old=
+    # The kubelet does not look at names with a leading dot, so it never sees half a file.
+    cat "$T/$i" > "$DIR/.$to.new"; sync "$DIR/.$to.new" 2>/dev/null || true
+    mv "$DIR/.$to.new" "$DIR/$to"
+    [ -z "$old" ] || [ "$old" = "$DIR/$to" ] || rm -f "$old"   # it was JSON and is YAML now, or the other way round
+    echo "helmsman-pod: $n $what; the kubelet starts it within a minute"
+  done < "$T/names"
+}
+
+cmd=${1-}; [ $# -gt 0 ] && shift
+case $cmd in
+  add) cmd_add "$@" ;;
+  check) cmd_check "$@" ;;
+  show)
+    [ $# -eq 1 ] || usage
+    f=$(file_of "$1") || die "no pod $1"
+    cat "$f" ;;
+  remove)
+    [ $# -eq 1 ] || usage
+    f=$(file_of "$1") || die "no pod $1"
+    rm -f "$f"; sync "$DIR" 2>/dev/null || true
+    echo "helmsman-pod: $1 removed; the kubelet stops it, within its grace period" ;;
+  *) usage ;;
+esac
