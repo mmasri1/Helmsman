@@ -13,6 +13,7 @@ A tiny, read-only Debian-based OS whose only job is to run Kubernetes pods.
 - Graceful shutdown: pods get their preStop hooks and grace periods at every reboot and poweroff
 - Private registries: mirrors, private CAs and logins, so a node can run without Internet access
 - Boots on BIOS and UEFI, fills the disk it is on, and installs itself from a USB stick
+- Self-checks: one command says what is wrong with a node, and the cluster sees it as a node condition
 - Resets: take a node out of its cluster, or make the machine as new, with one command
 - One image for every machine: per-machine settings are kept on `/var`
 - Rotated service logs, key-only SSH, and a watchdog that resets a hung node
@@ -115,6 +116,22 @@ The node and its pods are first reported as not ready, so Services stop sending 
 
 All pods together get `SHUTDOWN_TIMEOUT` seconds (default 90, `0` does not wait): raise it with `helmsman-config set` if yours need longer, and give the hypervisor at least as much. The log is `/var/log/helmsman-shutdown.log`.
 
+## What is wrong with this node?
+```sh
+helmsman-doctor                      # every check, with what to do about each problem
+helmsman-doctor bundle               # logs, settings and state in one .tar.gz
+ssh root@NODE helmsman-doctor bundle - > node.tar.gz
+```
+It looks at the disk, memory, settings, network, clock, services, containerd, the kubelet, the cluster connection and its certificate, updates, and how the last boot ended. It changes nothing, and exits with 1 when a check failed.
+
+The `doctor` service does the same every `DOCTOR_INTERVAL` minutes (default 5, `0` turns it off) and logs what changed (`helmsman-logs doctor`). On a joined node it also sets the node condition `HelmsmanHealthy`, so the whole cluster can be seen at once:
+```sh
+kubectl get nodes -o custom-columns='NODE:.metadata.name,HEALTHY:.status.conditions[?(@.type=="HelmsmanHealthy")].status,WHY:.status.conditions[?(@.type=="HelmsmanHealthy")].message'
+```
+It is `False` when a check failed; warnings leave it `True` and are in the message. Kubernetes does not act on it. A node that is down cannot report, so look at `Ready` too.
+
+The bundle leaves out private keys, registry passwords, the join token and pod logs, and blanks what looks like a token or password in the other logs. It does show addresses, host names and the pods' names and images: look through it before you send it to anyone.
+
 ## Leaving a cluster and factory reset
 ```sh
 helmsman-reset cluster                    # leave the cluster; the machine's settings stay
@@ -150,7 +167,7 @@ Configure the machine (applies on the next boot):
 helmsman-config set HOSTNAME=edge-7 ADDRESS=192.168.1.20/24 GATEWAY=192.168.1.1 DNS=192.168.1.1
 helmsman-config show
 ```
-Other keys: `INTERFACE`, `NTP`, `NODE_LABELS`, `NODE_TAINTS`, `LOG_MAX_MB`, `SSH_PORT`, `WATCHDOG_TIMEOUT`, `UPDATE_CHANNEL`, `UPDATE_INTERVAL`, `UPDATE_WINDOW`, `DRAIN_TIMEOUT`, `SHUTDOWN_TIMEOUT`, `GROW_DATA` (the update, drain and shutdown settings take effect the next time they are used, without a reboot). Without `ADDRESS` the node uses DHCP.
+Other keys: `INTERFACE`, `NTP`, `NODE_LABELS`, `NODE_TAINTS`, `LOG_MAX_MB`, `SSH_PORT`, `WATCHDOG_TIMEOUT`, `UPDATE_CHANNEL`, `UPDATE_INTERVAL`, `UPDATE_WINDOW`, `DRAIN_TIMEOUT`, `SHUTDOWN_TIMEOUT`, `DOCTOR_INTERVAL`, `GROW_DATA` (the update, drain, shutdown and doctor settings take effect the next time they are used, without a reboot). Without `ADDRESS` the node uses DHCP.
 
 Enable SSH by adding a key (nothing listens until you do):
 ```sh
