@@ -6,7 +6,8 @@ apiVersion: kubelet.config.k8s.io/v1beta1
 kind: KubeletConfiguration
 cgroupDriver: cgroupfs
 containerRuntimeEndpoint: unix:///run/containerd/containerd.sock
-staticPodPath: /etc/kubernetes/manifests
+# On the data partition, as the root is read-only (helmsman-pod).
+staticPodPath: /var/lib/helmsman/pods
 failSwapOn: false
 # The client certificate comes from TLS bootstrap and is renewed before it expires.
 rotateCertificates: true

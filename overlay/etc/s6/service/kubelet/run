@@ -3,6 +3,9 @@ exec 2>&1
 # No s6-rc, so order by hand: wait for containerd's socket.
 while [ ! -S /run/containerd/containerd.sock ]; do sleep 1; done
 
+# Its static pods (helmsman-pod). Private: a manifest may hold passwords in its environment.
+mkdir -p -m 0700 /var/lib/helmsman/pods
+
 ENV=/var/lib/helmsman/join.env
 BOOTSTRAP=/var/lib/kubelet/bootstrap-kubeconfig
 KUBECONFIG=/var/lib/kubelet/kubeconfig

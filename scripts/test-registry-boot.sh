@@ -54,8 +54,8 @@ wait_n() { # login-count, label: a shell prompt after the Nth autologin
 served() { grep -q "^HEAD /v2/$1 200$" "$T/reg.log" && echo "ok: $2" || fail "$2"; }
 # Result markers are built with $(...) so the tty echo of the typed command cannot match.
 HEALTHY='$(for i in $(seq 150); do busybox wget -qO- http://127.0.0.1:10248/healthz 2>/dev/null | grep -q ok && { echo healthy; exit; }; sleep 2; done)'
-start_pod() { # the manifest directory is on the read-only root: use a tmpfs over it
-  echo "mountpoint -q /etc/kubernetes/manifests || mount -t tmpfs tmpfs /etc/kubernetes/manifests; curl -fsS -o /etc/kubernetes/manifests/$1.json http://10.0.2.2:$WPORT/$1.json" >&3
+start_pod() {
+  echo "curl -fsS -o /var/lib/helmsman/pods/$1.json http://10.0.2.2:$WPORT/$1.json" >&3
 }
 REG=10.0.2.2:$PORT
 
