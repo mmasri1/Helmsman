@@ -8,6 +8,7 @@
 #   helmsman-drain resume                        # run at boot: undo the cordon of a drain that ended in a reboot
 #   helmsman-drain offline                       # run at shutdown: report the node and its pods as not ready
 #   helmsman-drain condition TYPE True|False|Unknown REASON MESSAGE   # run by helmsman-doctor: a condition on the node
+#   helmsman-drain pods                          # this node's pods as the API server has them, as JSON
 #
 # It talks to the API server as the node itself, with the kubelet's client certificate: the
 # Node authorizer lets a node cordon itself and evict the pods bound to it, and nothing on
@@ -36,7 +37,7 @@ INTERVAL=${HELMSMAN_DRAIN_INTERVAL:-5}
 
 die() { echo "helmsman-drain: $*" >&2; exit 1; }
 say() { echo "helmsman-drain: $*"; }
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # The kubelet writes its kubeconfig when the cluster has signed its certificate.
 kc() { sed -n "s/^ *$1: *//p" "$KUBECONFIG" 2>/dev/null | head -1 | tr -d "\"'"; }
@@ -269,6 +270,14 @@ cmd_condition() { # TYPE STATUS REASON MESSAGE
   [ "$CODE" = 200 ] || die "cannot report $1 on node $NODE: $(why)"
 }
 
+cmd_pods() {
+  joined || die "this node is not joined to a cluster"
+  connect
+  api GET "/api/v1/pods?fieldSelector=spec.nodeName%3D$NODE"
+  [ "$CODE" = 200 ] || die "cannot list the pods on $NODE: $(why)"
+  cat "$T/out"
+}
+
 [ $# -gt 0 ] || usage
 cmd=$1; shift
 case $cmd in
@@ -296,6 +305,7 @@ case $cmd in
     sync; $REBOOT ;;
   resume) [ $# -eq 0 ] || usage; cmd_resume ;;
   offline) [ $# -eq 0 ] || usage; cmd_offline ;;
+  pods) [ $# -eq 0 ] || usage; cmd_pods ;;
   condition) [ $# -eq 4 ] || usage; cmd_condition "$@" ;;
   -h|--help|help) usage ;;
   *) die "unknown command: $cmd" ;;
