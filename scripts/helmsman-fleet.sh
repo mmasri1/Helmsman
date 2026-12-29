@@ -11,6 +11,7 @@
 #   helmsman-fleet.sh pod NODES FILE...             # run these pods on each node, as helmsman-pod add
 #   helmsman-fleet.sh bundle NODES [DIR]            # a support bundle from each node, into DIR (default: .)
 #   helmsman-fleet.sh reboot NODES [--yes]          # drain and reboot, one node at a time
+#   helmsman-fleet.sh update NODES URL|--channel [--yes]    # update the OS, one node at a time
 #
 # NODES is all, a name, a @group, or several of them: edge-1,@lab
 #
@@ -23,7 +24,7 @@
 # whose host key changed, as after a factory reset, is refused until you clear it with ssh-keygen -R.
 # HELMSMAN_SSH_OPTS adds options for ssh, like "-i KEY" or "-J JUMPHOST".
 #
-# reboot does one node after the other. A node with a problem is not touched, and the next one only
+# reboot and update do one node after the other. A node with a problem is not touched, and the next one only
 # follows when this one is back, healthy and taking pods again. At the first problem everything stops.
 set -euo pipefail
 
@@ -32,7 +33,7 @@ SSH=${HELMSMAN_SSH:-ssh}        # tests put a stand-in here
 
 die() { echo "helmsman-fleet: $*" >&2; exit 1; }
 say() { echo "helmsman-fleet: $*"; }
-usage() { sed -n '4,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 if [ -n "${HELMSMAN_FLEET-}" ]; then FLEET=$HELMSMAN_FLEET
 elif [ -f fleet.conf ]; then FLEET=fleet.conf
@@ -292,9 +293,63 @@ cmd_reboot() {
   select_nodes "$which"; confirm reboot; one_by_one reboot_node
 }
 
+UPDATE=
+update_node() {
+  local id rc=0 out=$T/$1.update target now
+  id=$(boot_id "$2") && [ -n "$id" ] || { echo "$1: does not answer" >&2; return 1; }
+  echo "$1: updating from $(on "$2" 'sed -n s/^VERSION=//p /etc/helmsman-release' < /dev/null)"
+  on "$2" "$UPDATE" < /dev/null 2>&1 | tr '\r' '\n' | tee "$out" | sed -n "s/^helmsman-/$1: helmsman-/p" || rc=${PIPESTATUS[0]}
+  [ "$rc" = 0 ] || [ "$rc" = 255 ] || { echo "$1: the update did not install" >&2; return 1; }
+  # Two ways to say it: install names the slot, and auto the version (also one it had installed before).
+  target=$(sed -nE 's/^helmsman-update: (slot [ab] \()?([^ )]+)(\)| from the channel) will be tried on the next boot.*/\2/p' "$out" | tail -1)
+  if [ -z "$target" ]; then
+    [ "$rc" = 0 ] || { echo "$1: the connection was lost before the update was installed" >&2; return 1; }
+    grep -q '^helmsman-update: up to date' "$out" && return 0
+    # An earlier trial of it failed here, or another version waits for a reboot.
+    echo "$1: was not updated, for the reason above" >&2; return 1
+  fi
+  ! grep -q 'reboot postponed' "$out" || { echo "$1: pods could not be moved away; $target waits for a reboot" >&2; return 1; }
+  back "$1" "$2" "$id" || return 1
+  # Healthy may still be the old OS, after the new one was given up.
+  now=$(on "$2" 'sed -n s/^VERSION=//p /etc/helmsman-release' < /dev/null)
+  [ "$now" = "$target" ] || { echo "$1: runs $now again: $target did not come up healthy (helmsman-logs update)" >&2; return 1; }
+  # The node keeps it by itself (helmsman-update health); until then the next boot is the old OS.
+  # Read from the log: helmsman-update status may get in the way of that.
+  local i
+  for ((i = 0; i < 30; i++)); do
+    if on "$2" "grep -F ' will be tried on the next boot' -A 1000 /var/log/helmsman-update.log | tac | sed '/will be tried on the next boot/q' | grep -qF '($target) marked good'" < /dev/null; then
+      echo "$1: runs $target and keeps it"; return 0
+    fi
+    sleep "$POLL"
+  done
+  echo "$1: runs $target, but has not marked it good: the next boot would go back" >&2
+  return 1
+}
+cmd_update() {
+  [ $# -ge 2 ] || usage
+  local which=$1 src= channel=; shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --yes) YES=1 ;;
+      --channel) channel=1 ;;
+      http://*|https://*) [ -z "$src" ] || usage; src=$1 ;;
+      *) die "expected the http(s) URL of an update, or --channel; got '$1'" ;;
+    esac
+    shift
+  done
+  if [ -n "$channel" ]; then
+    [ -z "$src" ] || die "a URL or --channel, not both"
+    UPDATE='helmsman-update auto --now'; src='what their channel offers'
+  else
+    [ -n "$src" ] || usage
+    UPDATE=$(quoted helmsman-update install "$src")
+  fi
+  select_nodes "$which"; confirm "update to $src"; one_by_one update_node
+}
+
 [ $# -gt 0 ] || usage
 cmd=$1; shift
 case $cmd in
-  list|add|remove|run|status|doctor|set|pod|bundle|reboot) "cmd_$cmd" "$@" ;;
+  list|add|remove|run|status|doctor|set|pod|bundle|reboot|update) "cmd_$cmd" "$@" ;;
   *) usage ;;
 esac
