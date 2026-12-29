@@ -111,7 +111,7 @@ check_time() {
     fail time "the clock says $(date -u '+%Y-%m-%d %H:%M') UTC, before this OS was built" "helmsman-config set NTP=pool.ntp.org, or set the machine's clock"; return
   fi
   if [ -z "$($CONFIG get NTP 2>/dev/null)" ]; then ok time "$(date -u '+%Y-%m-%d %H:%M') UTC, no NTP servers set"; return; fi
-  leap=$(timeout 10 chronyc -n -h "$R/run/chrony/chronyd.sock" tracking 2>/dev/null | sed -n 's/^Leap status *: *//p')
+  leap=$(timeout --foreground 10 chronyc -n -h "$R/run/chrony/chronyd.sock" tracking 2>/dev/null | sed -n 's/^Leap status *: *//p')
   case $leap in
     Normal|Insert*|Delete*) ok time "in sync with NTP" ;;
     *) warn time "not in sync with the NTP servers${leap:+ ($leap)}" "helmsman-logs ntp; is UDP port 123 open to them?" ;;
@@ -136,7 +136,7 @@ check_services() {
 }
 
 check_containerd() {
-  if timeout 15 ctr version >/dev/null 2>&1; then ok containerd "answers"
+  if timeout --foreground 15 ctr version >/dev/null 2>&1; then ok containerd "answers"
   else fail containerd "does not answer" "helmsman-logs containerd"; fi
 }
 
@@ -161,7 +161,7 @@ check_cluster() {
   elif ! openssl x509 -noout -checkend 259200 -in "$crt" >/dev/null 2>&1; then
     warn certificate "expires on $end and was not renewed yet" "is there a request waiting? kubectl get csr"
   else ok certificate "valid until $end"; fi
-  if ! st=$(timeout 90 $DRAIN status 2>&1); then
+  if ! st=$(timeout --foreground 90 $DRAIN status 2>&1); then
     fail cluster "$(echo "$st" | sed -n 's/^helmsman-drain: //p' | tail -1 | grep . || echo 'the API server does not answer')" "is the API server reachable from here, and does the node still exist? kubectl get nodes"
     return
   fi
@@ -230,11 +230,12 @@ cmd_report() {
   elif [ -n "$problems" ]; then status=True reason=Warnings
   else status=True reason=AllChecksPassed; fi
   message=$(printf '%s\n' "$problems" | sort -t'|' -k1,1 | awk -F'|' '$2 { printf "%s%s: %s", sep, $2, $3; sep = "; " }' | cut -c1-1000)
-  timeout 90 $DRAIN condition HelmsmanHealthy "$status" "$reason" "${message:-nothing wrong}"
+  timeout --foreground 90 $DRAIN condition HelmsmanHealthy "$status" "$reason" "${message:-nothing wrong}"
 }
 
 # As in helmsman-update agent: s6 stops only this process and then waits for its log pipe to
-# close, so children run in the background and go down with it.
+# close, so children run in the background and go down with it. (timeout --foreground: without it,
+# timeout moves its command to a process group of its own, which that TERM would not reach.)
 watch_run() { "$@" & wait $!; }
 cmd_watch() {
   trap 'trap "" TERM; kill -TERM 0; exit 0' TERM
@@ -259,7 +260,7 @@ scrub() {
 put() {
   f=$B/$1; shift
   mkdir -p "${f%/*}"
-  { timeout 120 "$@" 2>&1 || echo "(exit status $?: $*)"; } | scrub > "$f"
+  { timeout --foreground 120 "$@" 2>&1 || echo "(exit status $?: $*)"; } | scrub > "$f"
 }
 put_file() { [ ! -f "$2" ] || put "$1" tail -n 5000 "$2"; }
 
