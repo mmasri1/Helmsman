@@ -32,6 +32,7 @@ SERVICES=$R/run/service
 CONFIG=${HELMSMAN_CONFIG:-helmsman-config}
 DRAIN=${HELMSMAN_DRAIN:-helmsman-drain}
 REGISTRY=${HELMSMAN_REGISTRY:-helmsman-registry}
+POD=${HELMSMAN_POD:-helmsman-pod}
 WATCHDOG=${HELMSMAN_WATCHDOG:-helmsman-watchdog}
 
 die() { echo "helmsman-doctor: $*" >&2; exit 1; }
@@ -171,6 +172,16 @@ check_cluster() {
   else ok cluster "node $node is ready"; fi
 }
 
+check_pods() { # the ones of helmsman-pod; the cluster looks after its own
+  [ -n "$(ls "$H/pods" 2>/dev/null)" ] || return 0
+  st=$(timeout --foreground 60 $POD list 2>/dev/null | tail -n +2)
+  # NAME STATE READY RESTARTS IMAGES
+  bad=$(printf '%s\n' "$st" | awk '$2 != "Completed" { split($3, r, "/"); if ($2 != "Running" || r[1] != r[2]) printf "%s%s (%s, %s ready)", sep, $1, $2, $3; if ($2 != "Running" || r[1] != r[2]) sep = ", " }')
+  if [ -z "$st" ]; then warn pods "cannot tell how this node's own pods are" "helmsman-pod list"
+  elif [ -n "$bad" ]; then warn pods "$bad" "helmsman-pod logs NAME; before a container starts, helmsman-logs kubelet"
+  else ok pods "this node's own pods: $(printf '%s\n' "$st" | wc -l) running or completed"; fi
+}
+
 check_update() {
   w=$H/update
   if [ -s "$w/postponed" ]; then
@@ -192,7 +203,7 @@ check_boot() {
 }
 
 run_checks() {
-  for c in data space memory settings network time services containerd kubelet cluster update boot; do "check_$c"; done
+  for c in data space memory settings network time services containerd kubelet cluster pods update boot; do "check_$c"; done
 }
 count() { printf '%s\n' "$RESULT" | grep -c "^$1|"; }
 
@@ -298,6 +309,7 @@ cmd_bundle() {
   put helmsman/ssh-keys $CONFIG ssh-key list
   put helmsman/registries $REGISTRY list
   put helmsman/disk helmsman-disk status
+  put helmsman/pods $POD list   # not the manifests: they may hold passwords
   put helmsman/watchdog $WATCHDOG status
   put helmsman/cluster $DRAIN status
   put_file helmsman/join.env "$H/join.env"
