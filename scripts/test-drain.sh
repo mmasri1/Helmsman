@@ -33,6 +33,7 @@ said() { grep -q -e "$1" "$T/out"; }
 check "not joined: status says so" '[ "$(val JOINED)" = no ]'
 check "not joined: drain has nothing to do" 'd drain && said "not joined to a cluster; nothing to drain"'
 check "not joined: cordon fails" '! d cordon && said "not joined"'
+check "not joined: offline has nothing to report" 'd offline && [ ! -s "$T/out" ]'
 check "not joined: reboot reboots" 'd reboot && [ -e "$T/rebooted" ]'; rm -f "$T/rebooted"
 
 # Two nodes; this machine is node-1, with the kubeconfig a kubelet writes after its TLS bootstrap.
@@ -160,6 +161,15 @@ check "a node cordoned by someone else drains" 'd drain --until-boot --timeout 3
 check "and stays cordoned after the reboot" 'd resume && [ "$(unsched node-1)" = true ]'
 k uncordon node-1 >/dev/null
 
+# Going down: the cluster hears it at once, and stops sending traffic to the pods.
+k run here --image=x --overrides='{"spec":{"nodeName":"node-1","terminationGracePeriodSeconds":0}}' >/dev/null
+k patch pod here --subresource=status --type=merge -p '{"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}' >/dev/null
+cond() { k get "$1" "$2" -o jsonpath="{.status.conditions[?(@.type==\"$3\")].$4}"; }
+check "offline: the node is not ready, and says why" 'd offline && [ "$(cond node node-1 Ready status),$(cond node node-1 Ready reason)" = "False,NodeShutdown" ]'
+check "offline: its other conditions and its status stay" '[ "$(k get node node-1 -o jsonpath={.status.nodeInfo.bootID},{.status.capacity.cpu})" = boot-2,4 ]'
+check "offline: Services drop its pods" 'until_ok "[ \"\$(cond pod here Ready status)\" = False ]"'
+k delete pod here --force --grace-period=0 >/dev/null; node_status node-1 boot-2 True
+
 # Settings.
 sh "$CFG" set DRAIN_TIMEOUT=0 >/dev/null
 check "DRAIN_TIMEOUT=0: updates do not drain" 'd drain --until-boot && said "not draining" && [ -z "$(unsched node-1)" ]'
@@ -178,6 +188,7 @@ check "an API server with another CA is refused" '! d drain --timeout 2 && said 
 cp "$T/cp/ca.crt" "$R/helmsman/pki/ca.crt"
 scripts/test-control-plane.sh stop "$T/cp"
 check "an API server that does not answer: drain fails" '! d drain --until-boot --timeout 2 && said "cannot read node node-1"'
+check "and offline fails, without waiting long" '! timeout 15 sh "$DRAIN" offline > "$T/out" 2>&1 && said "cannot report node node-1"'
 check "and reboot --force still reboots" 'd reboot --force && [ -e "$T/rebooted" ]'
 
 echo "$pass passed, $failed failed"

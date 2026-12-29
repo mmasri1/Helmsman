@@ -6,6 +6,7 @@
 #   helmsman-drain reboot [--timeout S] [--force]   # drain, reboot, and take pods again once the node is ready
 #   helmsman-drain cordon | uncordon             # stop or start taking new pods
 #   helmsman-drain resume                        # run at boot: undo the cordon of a drain that ended in a reboot
+#   helmsman-drain offline                       # run at shutdown: report the node and its pods as not ready
 #
 # It talks to the API server as the node itself, with the kubelet's client certificate: the
 # Node authorizer lets a node cordon itself and evict the pods bound to it, and nothing on
@@ -34,7 +35,7 @@ INTERVAL=${HELMSMAN_DRAIN_INTERVAL:-5}
 
 die() { echo "helmsman-drain: $*" >&2; exit 1; }
 say() { echo "helmsman-drain: $*"; }
-usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # The kubelet writes its kubeconfig when the cluster has signed its certificate.
 kc() { sed -n "s/^ *$1: *//p" "$KUBECONFIG" 2>/dev/null | head -1 | tr -d "\"'"; }
@@ -226,6 +227,27 @@ cmd_resume() {
   done
 }
 
+# The kubelet is down by now and would only be missed after 40 seconds or more. Until then
+# Services would go on sending traffic to pods here that are stopping. They go by the pods'
+# readiness, which a node that is not ready does not change, so report both, as a kubelet does
+# when it shuts down. The kubelet reports what is ready again after the reboot.
+cmd_offline() {
+  joined || return 0
+  connect
+  t=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  not_ready='"type":"Ready","status":"False","reason":"NodeShutdown","message":"the node is shutting down","lastTransitionTime":"'$t'"'
+  type=application/strategic-merge-patch+json
+  api PATCH "/api/v1/nodes/$NODE/status" $type '{"status":{"conditions":[{'"$not_ready"',"lastHeartbeatTime":"'"$t"'"}]}}'
+  [ "$CODE" = 200 ] || die "cannot report node $NODE as not ready: $(why)"
+  list_pods || die "cannot list the pods on $NODE: $(why)"
+  awk -v s="$SERVER" '$1 != "finished" { printf "url = \"%s/api/v1/namespaces/%s/pods/%s/status\"\noutput = \"/dev/null\"\n", s, $2, $3 }' "$T/pods" > "$T/urls"
+  n=$(grep -c ^url "$T/urls") || true
+  # One curl for all of them, in parallel: there may be hundreds, and little time.
+  [ "$n" -eq 0 ] || curl -sS -Z --connect-timeout 5 --max-time 10 --cacert "$CA" --cert "$CERT" --key "$KEY" -X PATCH \
+    -H "Content-Type: $type" --data-binary '{"status":{"conditions":[{'"$not_ready"'}]}}' -w '%{http_code}\n' -K "$T/urls" > "$T/codes" 2>/dev/null || true
+  say "node $NODE is reported as not ready, with $([ "$n" -eq 0 ] && echo 0 || grep -c '^200$' "$T/codes") of its $n pod(s)"
+}
+
 [ $# -gt 0 ] || usage
 cmd=$1; shift
 case $cmd in
@@ -252,6 +274,7 @@ case $cmd in
     fi
     sync; $REBOOT ;;
   resume) [ $# -eq 0 ] || usage; cmd_resume ;;
+  offline) [ $# -eq 0 ] || usage; cmd_offline ;;
   -h|--help|help) usage ;;
   *) die "unknown command: $cmd" ;;
 esac
