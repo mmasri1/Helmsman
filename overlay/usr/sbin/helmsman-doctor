@@ -1,0 +1,208 @@
+#!/bin/sh
+# helmsman-doctor: what is wrong with this node, and what to do about it.
+#
+#   helmsman-doctor [check] [--problems]   # run every check; --problems leaves out what is fine
+#
+# One line per check: ok, warn (works, but look at it) or FAIL (the node cannot do its job), with
+# what to do under it. The exit status is 1 when a check failed, and 0 otherwise.
+# It only looks: nothing is changed, restarted or repaired.
+#
+# It does not say which OS slot is on trial: helmsman-update status mounts the boot partition for
+# that, which must not happen while an update is being installed.
+set -u
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# HELMSMAN_ROOT prefixes every path (tests run this on the build host).
+R=${HELMSMAN_ROOT-}
+H=$R/var/lib/helmsman
+KUBELET=$R/var/lib/kubelet
+SERVICES=$R/run/service
+CONFIG=${HELMSMAN_CONFIG:-helmsman-config}
+DRAIN=${HELMSMAN_DRAIN:-helmsman-drain}
+REGISTRY=${HELMSMAN_REGISTRY:-helmsman-registry}
+WATCHDOG=${HELMSMAN_WATCHDOG:-helmsman-watchdog}
+
+die() { echo "helmsman-doctor: $*" >&2; exit 1; }
+usage() { sed -n '2,4p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+# Checks print "LEVEL|NAME|WHAT|WHAT TO DO" lines.
+tell() { l=$1 n=$2 w=$3; shift 3; printf '%s|%s|%s|%s\n' "$l" "$n" "$(printf '%s' "$w" | tr '\n|' ' /')" "$*"; }
+ok() { tell ok "$@"; }
+warn() { tell warn "$@"; }
+fail() { tell FAIL "$@"; }
+uptime_s() { cut -d. -f1 "$R/proc/uptime"; }
+
+check_data() {
+  # The last mount on /var is the one in effect.
+  m=$(awk '$2 == "/var" { d = $1; t = $3; o = $4 } END { if (d) print d, t, o }' "$R/proc/mounts")
+  # shellcheck disable=SC2086
+  set -- $m
+  if [ $# -lt 3 ] || [ "$2" = tmpfs ]; then
+    fail data "/var is not on the data partition: nothing survives a reboot" "helmsman-logs kernel shows whether the disk was found"
+    return
+  fi
+  dev=$1
+  case ",$3," in
+    *,ro,*) fail data "/var ($dev) is read-only, usually after a disk error" "look for I/O errors in helmsman-logs kernel; a reboot checks the filesystem" ;;
+    *)
+      errs=$(cat "$R/sys/fs/ext4/${dev##*/}/errors_count" 2>/dev/null || echo 0)
+      rc=$(cat "$R/run/helmsman-fsck-var" 2>/dev/null || echo 0)
+      if [ "$errs" -gt 0 ] 2>/dev/null; then fail data "$errs filesystem error(s) recorded on $dev" "back up what matters and check the disk; helmsman-logs kernel"
+      elif [ "$rc" -gt 1 ] 2>/dev/null; then fail data "the check of $dev at boot returned $rc" "reboot to check it again; if it stays, the disk may be failing"
+      else ok data "/var is $dev, writable"; fi ;;
+  esac
+}
+
+check_space() {
+  # The kubelet evicts pods below 10% free space or 5% free inodes on /var, and removes images from 85% used.
+  use=$(df -P "$R/var" 2>/dev/null | awk 'NR == 2 { sub("%", "", $5); print $5 }')
+  inodes=$(df -Pi "$R/var" 2>/dev/null | awk 'NR == 2 { sub("%", "", $5); print $5 }')
+  case $use in ''|*[!0-9]*) warn space "cannot tell how full /var is"; return ;; esac
+  case $inodes in ''|*[!0-9]*) inodes=0 ;; esac
+  todo="helmsman-logs shows the size of the logs; a larger disk is taken into use at the next boot"
+  if [ "$use" -ge 90 ] || [ "$inodes" -ge 95 ]; then fail space "/var is ${use}% full (inodes ${inodes}%): the kubelet evicts pods" "$todo"
+  elif [ "$use" -ge 85 ] || [ "$inodes" -ge 85 ]; then warn space "/var is ${use}% full (inodes ${inodes}%)" "$todo"
+  else ok space "/var is ${use}% full (inodes ${inodes}%)"; fi
+}
+
+check_memory() {
+  free=$(awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { if (t) printf "%d", a * 100 / t }' "$R/proc/meminfo")
+  [ -n "$free" ] || { warn memory "cannot read the memory in use"; return; }
+  if [ "$free" -lt 5 ]; then warn memory "only ${free}% of the memory is available" "set memory limits on the pods, or move some away"
+  else ok memory "${free}% of the memory is available"; fi
+}
+
+check_settings() {
+  bad=
+  if [ -f "$H/machine.conf" ]; then
+    e=$($CONFIG check 2>&1) || { bad=1; warn settings "machine.conf: $(echo "$e" | head -1 | sed 's/^[^ ]*: //')" "helmsman-config check lists every bad line; they are ignored"; }
+  fi
+  if [ -f "$H/registries.conf" ]; then
+    # Only that it is wrong, not the line: it may be a login.
+    $REGISTRY check >/dev/null 2>&1 || { bad=1; warn settings "registries.conf has settings that are ignored" "helmsman-registry check"; }
+  fi
+  [ -n "$bad" ] || ok settings "machine and registry settings are valid"
+}
+
+check_network() {
+  addr=$(ip -o -4 addr show scope global 2>/dev/null | awk '{ print $4 " on " $2; exit }')
+  if [ -z "$addr" ]; then fail network "no IPv4 address" "helmsman-logs network; with ADDRESS unset the node needs a DHCP server"; return; fi
+  if [ -z "$(ip -4 route show default 2>/dev/null)" ]; then warn network "$addr, but no default route" "set GATEWAY with helmsman-config, unless this network has none"
+  elif ! grep -q '^nameserver ' "$R/etc/resolv.conf" 2>/dev/null; then warn network "$addr, but no name server" "set DNS with helmsman-config, or have DHCP send one"
+  else ok network "$addr"; fi
+}
+
+check_time() {
+  # Certificates are what a wrong clock breaks first.
+  built=$(stat -c %Y "$R/etc/helmsman-release" 2>/dev/null || echo 0)
+  if [ "$(date +%s)" -lt "$built" ]; then
+    fail time "the clock says $(date -u '+%Y-%m-%d %H:%M') UTC, before this OS was built" "helmsman-config set NTP=pool.ntp.org, or set the machine's clock"; return
+  fi
+  if [ -z "$($CONFIG get NTP 2>/dev/null)" ]; then ok time "$(date -u '+%Y-%m-%d %H:%M') UTC, no NTP servers set"; return; fi
+  leap=$(timeout 10 chronyc -n -h "$R/run/chrony/chronyd.sock" tracking 2>/dev/null | sed -n 's/^Leap status *: *//p')
+  case $leap in
+    Normal|Insert*|Delete*) ok time "in sync with NTP" ;;
+    *) warn time "not in sync with the NTP servers${leap:+ ($leap)}" "helmsman-logs ntp; is UDP port 123 open to them?" ;;
+  esac
+}
+
+check_services() {
+  down= flapping= n=0 up=$(uptime_s)
+  for d in "$SERVICES"/*/; do
+    [ -d "$d" ] || continue
+    d=${d%/}; n=$((n + 1))
+    # "true true 1234": is it up, should it be, and for how many seconds
+    # shellcheck disable=SC2046
+    set -- $(s6-svstat -o up,wantedup,updownfor "$d" 2>/dev/null)
+    if [ "${1-}" != true ]; then down="$down ${d##*/}"
+    elif [ "$up" -gt 600 ] && [ "${3:-0}" -lt 30 ]; then flapping="$flapping ${d##*/}"; fi
+  done
+  if [ "$n" = 0 ]; then fail services "no services in $SERVICES"
+  elif [ -n "$down" ]; then fail services "not running:$down" "helmsman-logs NAME shows why"
+  elif [ -n "$flapping" ]; then warn services "started less than 30s ago:$flapping" "if that happens again and again, helmsman-logs NAME shows why"
+  else ok services "all $n running"; fi
+}
+
+check_containerd() {
+  if timeout 15 ctr version >/dev/null 2>&1; then ok containerd "answers"
+  else fail containerd "does not answer" "helmsman-logs containerd"; fi
+}
+
+check_kubelet() {
+  if curl -fs --max-time 10 http://127.0.0.1:10248/healthz 2>/dev/null | grep -q '^ok$'; then ok kubelet "healthy"
+  else fail kubelet "not healthy" "helmsman-logs kubelet"; fi
+}
+
+check_cluster() {
+  if [ ! -s "$KUBELET/kubeconfig" ]; then
+    if [ -f "$KUBELET/bootstrap-kubeconfig" ]; then
+      fail cluster "waiting for the cluster to sign this node's certificate" "kubectl get csr, then kubectl certificate approve NAME; an expired token shows in helmsman-logs kubelet"
+    elif [ -f "$H/join.env" ]; then fail cluster "join.env is there, but joining does not succeed" "helmsman-logs kubelet"
+    else ok cluster "not joined to one"; fi
+    return
+  fi
+  crt=$(sed -n 's/^ *client-certificate: *//p' "$KUBELET/kubeconfig" | head -1 | tr -d "\"'")
+  end=$(openssl x509 -noout -enddate -in "$crt" 2>/dev/null | sed 's/^notAfter=//')
+  if [ -z "$end" ]; then fail certificate "cannot read the node's certificate" "join again: helmsman-join"
+  elif ! openssl x509 -noout -checkend 0 -in "$crt" >/dev/null 2>&1; then
+    fail certificate "expired on $end" "check the clock; if it is right, join again with a new token: helmsman-join"
+  elif ! openssl x509 -noout -checkend 259200 -in "$crt" >/dev/null 2>&1; then
+    warn certificate "expires on $end and was not renewed yet" "is there a request waiting? kubectl get csr"
+  else ok certificate "valid until $end"; fi
+  if ! st=$(timeout 90 $DRAIN status 2>&1); then
+    fail cluster "$(echo "$st" | sed -n 's/^helmsman-drain: //p' | tail -1 | grep . || echo 'the API server does not answer')" "is the API server reachable from here, and does the node still exist? kubectl get nodes"
+    return
+  fi
+  node=$(echo "$st" | sed -n 's/^NODE=//p')
+  if ! echo "$st" | grep -qx 'READY=True'; then fail cluster "node $node is not ready" "kubectl describe node $node says why; often the network add-on is missing"
+  elif echo "$st" | grep -qx 'SCHEDULABLE=no'; then warn cluster "node $node is ready but takes no new pods" "helmsman-drain uncordon, once whoever cordoned it is done"
+  else ok cluster "node $node is ready"; fi
+}
+
+check_update() {
+  w=$H/update
+  if [ -s "$w/postponed" ]; then
+    warn update "$(head -1 "$w/postponed") waits because pods could not be moved away" "helmsman-drain status shows which; look at their PodDisruptionBudgets"
+  elif [ -s "$w/failed" ] && [ "$w/failed" -nt "$R/etc/helmsman-release" ]; then   # not once a newer OS runs
+    warn update "$(tail -1 "$w/failed") did not come up healthy here and was undone" "helmsman-logs update; publish a fixed version"
+  else ok update "running $(sed -n 's/^VERSION=//p' "$R/etc/helmsman-release" 2>/dev/null)"; fi
+}
+
+check_boot() {
+  st=$($WATCHDOG status 2>/dev/null)
+  last=$(echo "$st" | sed -n 's/^LAST_BOOT=//p')
+  if echo "$st" | grep -qx 'STATE=none'; then warn watchdog "no watchdog: a hung node stays hung" "helmsman-logs watchdog"; fi
+  case $last in
+    watchdog) warn boot "the previous boot hung and the watchdog reset it" "helmsman-logs NAME --all shows what came before" ;;
+    unclean) warn boot "the previous boot ended without a shutdown: a panic, a hang or a power loss" "helmsman-logs NAME --all shows what came before" ;;
+    *) ok boot "up for $(awk -v s="$(uptime_s)" 'BEGIN { d = int(s / 86400); h = int(s % 86400 / 3600); printf "%dd %dh %dm", d, h, int(s % 3600 / 60) }')" ;;
+  esac
+}
+
+run_checks() {
+  for c in data space memory settings network time services containerd kubelet cluster update boot; do "check_$c"; done
+}
+count() { printf '%s\n' "$RESULT" | grep -c "^$1|"; }
+
+cmd_check() {
+  all=1
+  while [ $# -gt 0 ]; do
+    case $1 in --problems) all= ;; *) die "unknown argument: $1" ;; esac
+    shift
+  done
+  RESULT=$(run_checks)
+  printf '%s\n' "$RESULT" | awk -F'|' -v all="$all" '
+    $1 == "ok" && !all { next }
+    { printf "%-5s %-12s %s\n", $1, $2, $3; if ($4 != "" && $1 != "ok") printf "%-5s %-12s -> %s\n", "", "", $4 }'
+  f=$(count FAIL) w=$(count warn)
+  if [ "$f" = 0 ] && [ "$w" = 0 ]; then echo "helmsman-doctor: nothing wrong"
+  else echo "helmsman-doctor: $f failed, $w warning(s)"; fi
+  [ "$f" = 0 ]
+}
+
+cmd=check
+case ${1-} in ''|--problems) ;; *) cmd=$1; shift ;; esac
+case $cmd in
+  check) cmd_check "$@" ;;
+  *) usage ;;
+esac
