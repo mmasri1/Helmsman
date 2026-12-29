@@ -9,6 +9,7 @@
 #   helmsman-fleet.sh doctor [NODES]                # what helmsman-doctor finds wrong on each node
 #   helmsman-fleet.sh set NODES KEY=VALUE...        # machine settings, as helmsman-config set
 #   helmsman-fleet.sh pod NODES FILE...             # run these pods on each node, as helmsman-pod add
+#   helmsman-fleet.sh bundle NODES [DIR]            # a support bundle from each node, into DIR (default: .)
 #
 # NODES is all, a name, a @group, or several of them: edge-1,@lab
 #
@@ -27,7 +28,7 @@ SSH=${HELMSMAN_SSH:-ssh}        # tests put a stand-in here
 
 die() { echo "helmsman-fleet: $*" >&2; exit 1; }
 say() { echo "helmsman-fleet: $*"; }
-usage() { sed -n '4,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '4,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 if [ -n "${HELMSMAN_FLEET-}" ]; then FLEET=$HELMSMAN_FLEET
 elif [ -f fleet.conf ]; then FLEET=fleet.conf
@@ -203,9 +204,29 @@ cmd_pod() {
   return $ok
 }
 
+cmd_bundle() {
+  [ $# -ge 1 ] && [ $# -le 2 ] || usage
+  select_nodes "$1"
+  local dir=${2:-.} n a g f bad= t
+  mkdir -p "$dir"
+  t=$(date -u +%Y%m%dT%H%M%SZ)
+  say "collecting, this can take a minute"
+  each 'helmsman-doctor bundle -'
+  while read -r n a g; do
+    f=$dir/helmsman-$n-$t.tar.gz
+    if [ "$(rc_of "$n")" = 0 ] && gzip -t "$T/$n.out" 2>/dev/null; then
+      (umask 077; cat "$T/$n.out" > "$f"); echo "$n: $f"
+    else
+      bad="$bad $n"; echo "$n: no bundle: $(tail -1 "$T/$n.err")" >&2
+    fi
+  done <<< "$SELECTED"
+  [ -z "$bad" ] || die "failed on:$bad"
+  say "look through them before you send them to anyone"
+}
+
 [ $# -gt 0 ] || usage
 cmd=$1; shift
 case $cmd in
-  list|add|remove|run|status|doctor|set|pod) "cmd_$cmd" "$@" ;;
+  list|add|remove|run|status|doctor|set|pod|bundle) "cmd_$cmd" "$@" ;;
   *) usage ;;
 esac
