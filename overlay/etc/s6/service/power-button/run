@@ -1,0 +1,13 @@
+#!/bin/sh
+exec 2>&1
+# The power button, which is also how a hypervisor or cloud asks a machine to shut down: without
+# anyone listening it is ignored, and the machine is cut off when the other side loses patience.
+# acpid runs /etc/acpi/PWRF/00000080, a poweroff that lets the pods stop first.
+modprobe evdev; modprobe button
+for i in 1 2 3 4 5; do
+  # Only once the button is there: acpid opens the devices it finds when it starts.
+  grep -q 'Power Button' /proc/bus/input/devices 2>/dev/null && exec busybox acpid -d -p /run/acpid.pid
+  sleep 1
+done
+echo "power-button: this machine has none"
+exec sleep infinity

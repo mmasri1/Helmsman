@@ -1,0 +1,4 @@
+#!/bin/sh
+# Ctrl-Alt-Del: the kernel sends it to PID 1 (see init).
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+exec reboot

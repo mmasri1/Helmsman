@@ -58,6 +58,9 @@ done
 helmsman-config apply || hostname "$(cat /etc/hostname)"
 ip link set lo up
 
+# Ctrl-Alt-Del asks PID 1 for a reboot (.s6-svscan/SIGINT) instead of resetting the machine on the spot.
+echo 0 > /proc/sys/kernel/ctrl-alt-del
+
 # Service tree lives in tmpfs so it is writable even with a read-only root.
 cp -a /etc/s6/service /run/service
 exec s6-svscan /run/service

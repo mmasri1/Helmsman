@@ -1,0 +1,4 @@
+#!/bin/sh
+# The power button (see the power-button service).
+echo "power-button: pressed"
+exec /usr/sbin/poweroff
