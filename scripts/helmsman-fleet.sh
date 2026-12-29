@@ -10,6 +10,7 @@
 #   helmsman-fleet.sh set NODES KEY=VALUE...        # machine settings, as helmsman-config set
 #   helmsman-fleet.sh pod NODES FILE...             # run these pods on each node, as helmsman-pod add
 #   helmsman-fleet.sh bundle NODES [DIR]            # a support bundle from each node, into DIR (default: .)
+#   helmsman-fleet.sh reboot NODES [--yes]          # drain and reboot, one node at a time
 #
 # NODES is all, a name, a @group, or several of them: edge-1,@lab
 #
@@ -21,6 +22,9 @@
 # known_hosts are used as they are. A node seen for the first time is trusted and remembered; one
 # whose host key changed, as after a factory reset, is refused until you clear it with ssh-keygen -R.
 # HELMSMAN_SSH_OPTS adds options for ssh, like "-i KEY" or "-J JUMPHOST".
+#
+# reboot does one node after the other. A node with a problem is not touched, and the next one only
+# follows when this one is back, healthy and taking pods again. At the first problem everything stops.
 set -euo pipefail
 
 PARALLEL=${PARALLEL:-16}        # how many nodes at once
@@ -28,7 +32,7 @@ SSH=${HELMSMAN_SSH:-ssh}        # tests put a stand-in here
 
 die() { echo "helmsman-fleet: $*" >&2; exit 1; }
 say() { echo "helmsman-fleet: $*"; }
-usage() { sed -n '4,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '4,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 if [ -n "${HELMSMAN_FLEET-}" ]; then FLEET=$HELMSMAN_FLEET
 elif [ -f fleet.conf ]; then FLEET=fleet.conf
@@ -224,9 +228,73 @@ cmd_bundle() {
   say "look through them before you send them to anyone"
 }
 
+WAIT=${WAIT:-1800}               # seconds a node gets to come back healthy
+POLL=${POLL:-10}
+# Fit to go on with: healthy, ready if it is in a cluster, and taking pods again after its drain.
+SETTLED='curl -fs --max-time 5 http://127.0.0.1:10248/healthz >/dev/null || { echo "the kubelet is not healthy"; exit 1; }
+[ ! -e /var/lib/helmsman/drain.cordoned ] || { echo "it does not take pods yet"; exit 1; }
+s=$(helmsman-drain status 2>&1) || { echo "$s" | tail -1; exit 1; }
+case $s in *JOINED=no*|*READY=True*) ;; *) echo "the cluster says it is not ready"; exit 1 ;; esac
+! command -v helmsman-doctor >/dev/null || d=$(helmsman-doctor --problems) || { echo "$d" | sed -n "s/^FAIL  *//p" | head -1; exit 1; }'
+
+confirm() { # WHAT
+  say "$1, one at a time: $(awk '{ print $1 }' <<< "$SELECTED" | paste -sd' ' -)"
+  [ -z "$YES" ] || return 0
+  local a=
+  read -r -p "Go on? [y/N] " a || true
+  case $a in y|Y|yes) ;; *) die "nothing was changed" ;; esac
+}
+boot_id() { on "$1" 'cat /proc/sys/kernel/random/boot_id' < /dev/null 2>/dev/null; }
+# back NAME ADDRESS OLD-BOOT-ID: wait until the node has rebooted and settled.
+back() {
+  local why='it has not gone down yet' last= id end=$((SECONDS + WAIT))
+  while [ $SECONDS -lt $end ]; do
+    sleep "$POLL"
+    if ! id=$(boot_id "$2") || [ -z "$id" ]; then why='it does not answer'
+    elif [ "$id" = "$3" ]; then why='it has not gone down yet'
+    elif why=$(on "$2" "$SETTLED" < /dev/null 2>&1); then return 0
+    else why=$(tail -1 <<< "$why"); fi
+    [ "$why" = "$last" ] || { echo "$1: waiting: $why"; last=$why; }
+  done
+  echo "$1: not back after ${WAIT}s: $why" >&2
+  return 1
+}
+# one_by_one FUNCTION: FUNCTION NAME ADDRESS for each node; the first failure ends it.
+one_by_one() {
+  local n a g finished= why
+  # The list is on descriptor 3, as ssh would read it from stdin.
+  while read -r n a g <&3; do
+    if ! why=$(on "$a" "$SETTLED" < /dev/null 2>&1); then
+      echo "$n: not touched: $(tail -1 <<< "$why")" >&2; stopped "$n" "$finished"
+    fi
+    "$1" "$n" "$a" || stopped "$n" "$finished"
+    finished="$finished $n"
+  done 3<<< "$SELECTED"
+  say "done:$finished"
+}
+stopped() { die "stopped at $1; done before it:${2:- none}. The nodes after it were not touched"; }
+
+YES=
+reboot_node() {
+  local id rc=0
+  id=$(boot_id "$2") && [ -n "$id" ] || { echo "$1: does not answer" >&2; return 1; }
+  echo "$1: draining and rebooting"
+  on "$2" 'helmsman-drain reboot' < /dev/null 2>&1 | sed "s/^/$1: /" || rc=${PIPESTATUS[0]}
+  # 255 is ssh's own: the connection went down with the node. back finds out if it was not that.
+  [ "$rc" = 0 ] || [ "$rc" = 255 ] || return 1
+  back "$1" "$2" "$id" || return 1
+  echo "$1: back and healthy"
+}
+cmd_reboot() {
+  [ $# -ge 1 ] || usage
+  local which=$1; shift
+  while [ $# -gt 0 ]; do case $1 in --yes) YES=1 ;; *) usage ;; esac; shift; done
+  select_nodes "$which"; confirm reboot; one_by_one reboot_node
+}
+
 [ $# -gt 0 ] || usage
 cmd=$1; shift
 case $cmd in
-  list|add|remove|run|status|doctor|set|pod|bundle) "cmd_$cmd" "$@" ;;
+  list|add|remove|run|status|doctor|set|pod|bundle|reboot) "cmd_$cmd" "$@" ;;
   *) usage ;;
 esac
