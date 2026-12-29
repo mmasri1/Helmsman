@@ -14,7 +14,7 @@
 # install is for physical machines: boot from a USB stick, then install onto the internal disk.
 # The disk gets the partitions of the one we booted from under new ids, GRUB for BIOS and UEFI,
 # the running OS in slot A, an empty slot B, and a new /var with this machine's settings: machine.conf,
-# join.env, registries.conf, update.conf and the SSH keys. --set changes settings of the
+# join.env, registries.conf, update.conf, the SSH keys and the pods of helmsman-pod. --set changes settings of the
 # installed system (KEY=VALUE as in helmsman-config), so one stick does for many machines.
 # Images, pods, logs, the SSH host key and the kubelet's certificate are not copied.
 set -eu
@@ -234,7 +234,7 @@ cmd_install() {
   mkdir -p "$MNT/lib/helmsman"
   kept=
   if [ -f "$T/machine.conf" ]; then install -m 0644 "$T/machine.conf" "$MNT/lib/helmsman/machine.conf"; kept="$kept machine.conf"; fi
-  for f in join.env registries.conf update.conf ssh/authorized_keys; do
+  for f in join.env registries.conf update.conf ssh/authorized_keys $(cd "$H" 2>/dev/null && ls -d pods/* 2>/dev/null); do
     [ -f "$H/$f" ] || continue
     [ "${f%/*}" = "$f" ] || install -d -m 0700 "$MNT/lib/helmsman/${f%/*}"
     cp -p "$H/$f" "$MNT/lib/helmsman/$f"; kept="$kept $f"
