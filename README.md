@@ -10,6 +10,7 @@ A tiny, read-only Debian-based OS whose only job is to run Kubernetes pods.
 - Signed updates: a node only installs an OS image signed by a key it was built with
 - Automatic updates: nodes follow an update channel and update themselves in a maintenance window
 - Drain before reboot: pods move to other nodes before an update restarts theirs, within their PodDisruptionBudgets
+- Graceful shutdown: pods get their preStop hooks and grace periods at every reboot and poweroff
 - Private registries: mirrors, private CAs and logins, so a node can run without Internet access
 - Boots on BIOS and UEFI, fills the disk it is on, and installs itself from a USB stick
 - Resets: take a node out of its cluster, or make the machine as new, with one command
@@ -25,7 +26,7 @@ scripts/run-qemu.sh       # boot it on the serial console (root, no password)
 FIRMWARE=uefi scripts/run-qemu.sh   # the same through UEFI
 ```
 
-Tests are the `scripts/test-*.sh` scripts. The `*-boot.sh` ones boot QEMU and take several minutes. The `test-drain*.sh` ones and `test-reset-boot.sh` run a real Kubernetes control plane on the build host, downloaded on first use. `test-disk.sh` works on loop devices and needs sudo. `test-registry-pull.sh` runs the image's containerd on the build host and needs sudo.
+Tests are the `scripts/test-*.sh` scripts. The `*-boot.sh` ones boot QEMU and take several minutes. The `test-drain*.sh` ones, `test-reset-boot.sh` and `test-shutdown-boot.sh` run a real Kubernetes control plane on the build host, downloaded on first use. `test-disk.sh` works on loop devices and needs sudo. `test-registry-pull.sh` and `test-shutdown.sh` run the image's containerd on the build host and need sudo.
 
 ## Physical machines
 The default image has Debian's cloud kernel, which is for virtual machines. For physical ones, build with the generic kernel and write the image to a USB stick:
@@ -100,9 +101,19 @@ Evictions honour PodDisruptionBudgets. If pods cannot leave within `DRAIN_TIMEOU
 - `install` keeps the new version for the next reboot but does not reboot
 - `rollback` reboots anyway
 
-`--no-drain` skips the drain. Static pods, DaemonSet pods and pods without a controller stay and come back with the node. `emptyDir` data is lost when a pod moves, as with any eviction. A plain `reboot` does not drain.
+`--no-drain` skips the drain. Static pods, DaemonSet pods and pods without a controller stay and come back with the node. `emptyDir` data is lost when a pod moves, as with any eviction. A plain `reboot` does not drain, but [stops the pods properly](#reboot-and-poweroff).
 
 The node uses its kubelet certificate for this, so there is nothing to set up, and it cannot evict pods on other nodes.
+
+## Reboot and poweroff
+```sh
+reboot                       # or poweroff: stops the pods first, in the background
+reboot --now                 # does not wait for them; also ends a wait that has begun
+helmsman-shutdown status     # each container's grace period and hook
+```
+The node and its pods are first reported as not ready, so Services stop sending them traffic. Then each container gets its `preStop` hook, its stop signal, and as long as its pod's `terminationGracePeriodSeconds` say. Pods on the host's network, like network add-ons, go last. Updates, resets, the power button (also a hypervisor's shutdown request) and Ctrl-Alt-Del go the same way.
+
+All pods together get `SHUTDOWN_TIMEOUT` seconds (default 90, `0` does not wait): raise it with `helmsman-config set` if yours need longer, and give the hypervisor at least as much. The log is `/var/log/helmsman-shutdown.log`.
 
 ## Leaving a cluster and factory reset
 ```sh
@@ -139,7 +150,7 @@ Configure the machine (applies on the next boot):
 helmsman-config set HOSTNAME=edge-7 ADDRESS=192.168.1.20/24 GATEWAY=192.168.1.1 DNS=192.168.1.1
 helmsman-config show
 ```
-Other keys: `INTERFACE`, `NTP`, `NODE_LABELS`, `NODE_TAINTS`, `LOG_MAX_MB`, `SSH_PORT`, `WATCHDOG_TIMEOUT`, `UPDATE_CHANNEL`, `UPDATE_INTERVAL`, `UPDATE_WINDOW`, `DRAIN_TIMEOUT`, `GROW_DATA` (the update and drain settings take effect at the next check, without a reboot). Without `ADDRESS` the node uses DHCP.
+Other keys: `INTERFACE`, `NTP`, `NODE_LABELS`, `NODE_TAINTS`, `LOG_MAX_MB`, `SSH_PORT`, `WATCHDOG_TIMEOUT`, `UPDATE_CHANNEL`, `UPDATE_INTERVAL`, `UPDATE_WINDOW`, `DRAIN_TIMEOUT`, `SHUTDOWN_TIMEOUT`, `GROW_DATA` (the update, drain and shutdown settings take effect the next time they are used, without a reboot). Without `ADDRESS` the node uses DHCP.
 
 Enable SSH by adding a key (nothing listens until you do):
 ```sh
