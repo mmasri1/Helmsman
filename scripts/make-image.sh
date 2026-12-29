@@ -40,6 +40,9 @@ AUTHORIZED_KEYS=${AUTHORIZED_KEYS:-}
 # data partition, so even the first image is pulled through them. Prepare one with
 #   HELMSMAN_REGISTRIES=registries.conf sh overlay/usr/sbin/helmsman-registry mirror docker.io https://...
 REGISTRIES=${REGISTRIES:-}
+# Optional: pods that every machine from this image runs, joined to a cluster or not (helmsman-pod):
+# one manifest, or a directory of *.yaml, *.yml and *.json files with one pod each.
+PODS=${PODS:-}
 # Optional: update keys (Ed25519 public keys from scripts/sign-update.sh keygen; one file, or
 # a directory of *.pub) baked into the read-only root. An image with keys only installs
 # updates signed by one of them, and so does every update made from it.
@@ -64,6 +67,14 @@ if [ -n "$AUTHORIZED_KEYS" ]; then
 fi
 if [ -n "$REGISTRIES" ]; then
   sh overlay/usr/sbin/helmsman-registry check "$REGISTRIES" || exit 1
+fi
+pods=()
+if [ -n "$PODS" ]; then
+  if [ -d "$PODS" ]; then
+    for f in "$PODS"/*.yaml "$PODS"/*.yml "$PODS"/*.json; do [ ! -f "$f" ] || pods+=("$f"); done
+  else pods=("$PODS"); fi
+  [ ${#pods[@]} -gt 0 ] || { echo "PODS: no .yaml, .yml or .json file in $PODS" >&2; exit 1; }
+  sh overlay/usr/sbin/helmsman-pod check "${pods[@]}" || exit 1
 fi
 update_keys=()
 if [ -n "$UPDATE_KEYS" ]; then
@@ -155,6 +166,11 @@ if [ -n "$REGISTRIES" ]; then # 0600: it may hold passwords
   sudo install -d -m 0755 "$MNT/var/lib/helmsman"
   sudo install -m 0600 -o 0 -g 0 "$REGISTRIES" "$MNT/var/lib/helmsman/registries.conf"
   echo "seeded registries.conf: $(grep -cE '^[[:space:]]*(mirror|ca|login)[[:space:]]' "$REGISTRIES") registry setting(s)"
+fi
+if [ ${#pods[@]} -gt 0 ]; then # 0600: a manifest may hold passwords
+  sudo env HELMSMAN_ROOT="$MNT" sh overlay/usr/sbin/helmsman-pod add "${pods[@]}" >/dev/null 2>&1 \
+    || { echo "PODS: cannot put the pods on the data partition" >&2; exit 1; }
+  echo "seeded pods: ${#pods[@]} manifest(s), run on every machine from this image"
 fi
 
 sudo mount --bind /dev "$MNT/dev"; sudo mount -t devpts devpts "$MNT/dev/pts"
