@@ -13,6 +13,7 @@ A tiny, read-only Debian-based OS whose only job is to run Kubernetes pods.
 - Graceful shutdown: pods get their preStop hooks and grace periods at every reboot and poweroff
 - Private registries: mirrors, private CAs and logins, so a node can run without Internet access
 - Boots on BIOS and UEFI, fills the disk it is on, and installs itself from a USB stick
+- Pods without a cluster: put a manifest on a node, or in the image, and it runs there
 - Self-checks: one command says what is wrong with a node, and the cluster sees it as a node condition
 - Resets: take a node out of its cluster, or make the machine as new, with one command
 - One image for every machine: per-machine settings are kept on `/var`
@@ -42,7 +43,7 @@ Boot the machine from the stick, log in on the screen or the serial console, and
 helmsman-disk list                                             # which disks would do, and why not the others
 helmsman-disk install /dev/nvme0n1 --set HOSTNAME=edge-7       # erases it, after asking for its name
 ```
-The disk gets the running OS and the stick's settings, SSH keys and `join.env`; `--set` changes [machine settings](#machine-settings) on the way, so one stick does for many machines. Logs, images and the kubelet's certificate stay behind. Then power off, take out the stick and boot. A stick with a `join.env` joins the cluster itself when it boots, so leave that out of the image and run `helmsman-join` after installing if you do not want that.
+The disk gets the running OS and the stick's settings, SSH keys, [pods](#pods-without-a-cluster) and `join.env`; `--set` changes [machine settings](#machine-settings) on the way, so one stick does for many machines. Logs, images and the kubelet's certificate stay behind. Then power off, take out the stick and boot. A stick with a `join.env` joins the cluster itself when it boots, so leave that out of the image and run `helmsman-join` after installing if you do not want that.
 
 Secure Boot has to be off. Hardware that needs firmware files from Debian's `non-free-firmware` is not supported yet.
 
@@ -62,6 +63,25 @@ helmsman-update install https://updates.example/helmsman-root.ext4
 helmsman-update status
 helmsman-update rollback
 ```
+
+## Pods without a cluster
+A node also runs pods of its own, whether it joined a cluster or not:
+```sh
+helmsman-pod add web.yaml            # one Pod per file; the same name again replaces it
+curl -fsS https://example.com/web.yaml | helmsman-pod add -
+helmsman-pod list                    # state, containers ready, restarts
+helmsman-pod logs web -f
+helmsman-pod remove web
+```
+They start at every boot, without any API server, and stay through OS updates. To have them on every machine from an image, build it with `PODS=web.yaml` or `PODS=directory/`.
+
+These are the kubelet's static pods, so:
+- A manifest is a plain `Pod`, not a Deployment, and cannot use ConfigMaps, Secrets, service accounts or volume claims. Put settings in `env` and data in a `hostPath` volume under `/var/lib`.
+- Without a cluster there is no pod network: set `hostNetwork: true`. `helmsman-pod add` warns about both.
+- On a joined node they show up in `kubectl get pods` as `NAME-NODE`, but can only be changed on the node. A drain leaves them where they are.
+- `helmsman-reset cluster` keeps them, `helmsman-reset factory` removes them, also with `--keep-settings`.
+
+Manifests are kept in `/var/lib/helmsman/pods`, readable by root only. Images from a private registry need the [node's login](#private-registries-and-mirrors).
 
 ## Signed updates
 Make a key pair once, build the image with the public key, and sign each update with the private key:
@@ -122,7 +142,7 @@ helmsman-doctor                      # every check, with what to do about each p
 helmsman-doctor bundle               # logs, settings and state in one .tar.gz
 ssh root@NODE helmsman-doctor bundle - > node.tar.gz
 ```
-It looks at the disk, memory, settings, network, clock, services, containerd, the kubelet, the cluster connection and its certificate, updates, and how the last boot ended. It changes nothing, and exits with 1 when a check failed.
+It looks at the disk, memory, settings, network, clock, services, containerd, the kubelet, the cluster connection and its certificate, the pods of `helmsman-pod`, updates, and how the last boot ended. It changes nothing, and exits with 1 when a check failed.
 
 The `doctor` service does the same every `DOCTOR_INTERVAL` minutes (default 5, `0` turns it off) and logs what changed (`helmsman-logs doctor`). On a joined node it also sets the node condition `HelmsmanHealthy`, so the whole cluster can be seen at once:
 ```sh
