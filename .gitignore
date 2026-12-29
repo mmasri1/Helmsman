@@ -17,3 +17,6 @@ rootfs/
 *.qcow2
 *.raw
 *.iso
+
+# Addresses of your nodes (scripts/helmsman-fleet.sh)
+fleet.conf
