@@ -5,6 +5,8 @@
 #   helmsman-fleet.sh add NAME ADDRESS[:PORT] [GROUP,...]   # put a node in the list, or change it
 #   helmsman-fleet.sh remove NAME                   # take it off the list; the node itself is left alone
 #   helmsman-fleet.sh run NODES COMMAND...          # run a command on each node, all at once
+#   helmsman-fleet.sh status [NODES]                # version, uptime and health of each node
+#   helmsman-fleet.sh doctor [NODES]                # what helmsman-doctor finds wrong on each node
 #
 # NODES is all, a name, a @group, or several of them: edge-1,@lab
 #
@@ -23,7 +25,7 @@ SSH=${HELMSMAN_SSH:-ssh}        # tests put a stand-in here
 
 die() { echo "helmsman-fleet: $*" >&2; exit 1; }
 say() { echo "helmsman-fleet: $*"; }
-usage() { sed -n '4,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '4,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 if [ -n "${HELMSMAN_FLEET-}" ]; then FLEET=$HELMSMAN_FLEET
 elif [ -f fleet.conf ]; then FLEET=fleet.conf
@@ -136,9 +138,44 @@ cmd_run() {
   show_each
 }
 
+# What a node says about itself, as KEY=VALUE lines. Images from before helmsman-doctor only have
+# the kubelet's word.
+PROBE='echo BOOT=$(cat /proc/sys/kernel/random/boot_id)
+echo VERSION=$(sed -n s/^VERSION=//p /etc/helmsman-release)
+echo UP=$(cut -d. -f1 /proc/uptime)
+if command -v helmsman-doctor >/dev/null; then
+  if d=$(helmsman-doctor --problems); then echo HEALTH=ok; else echo HEALTH=FAIL; fi
+  echo "$d" | sed -n "s/^warn  */WARN=/p; s/^FAIL  */FAIL=/p"
+elif curl -fs --max-time 5 http://127.0.0.1:10248/healthz >/dev/null; then echo HEALTH=ok
+else echo HEALTH=FAIL; echo "FAIL=kubelet not healthy"; fi'
+key() { sed -n "s/^$2=//p" "$1" | head -1; }
+
+cmd_status() {
+  [ $# -le 1 ] || usage
+  select_nodes "${1:-all}"; each "$PROBE"
+  local n a g bad= up
+  printf '%-24s %-24s %-9s %-12s %s\n' NAME VERSION UP HEALTH PROBLEMS
+  while read -r n a g; do
+    if [ "$(rc_of "$n")" != 0 ]; then
+      bad=1
+      printf '%-24s %-24s %-9s %-12s %s\n' "$n" - - unreachable "$(tail -1 "$T/$n.err")"; continue
+    fi
+    up=$(key "$T/$n.out" UP | awk '{ if ($1 >= 86400) printf "%dd", $1 / 86400; else if ($1 >= 3600) printf "%dh", $1 / 3600; else printf "%dm", $1 / 60 }')
+    [ "$(key "$T/$n.out" HEALTH)" = ok ] || bad=1
+    # The names of the checks; helmsman-fleet.sh doctor has the rest.
+    printf '%-24s %-24s %-9s %-12s %s\n' "$n" "$(key "$T/$n.out" VERSION)" "$up" "$(key "$T/$n.out" HEALTH)" \
+      "$(sed -nE 's/^(WARN|FAIL)=([^ ]*).*/\2/p' "$T/$n.out" | paste -sd, -)"
+  done <<< "$SELECTED"
+  [ -z "$bad" ]
+}
+cmd_doctor() {
+  [ $# -le 1 ] || usage
+  select_nodes "${1:-all}"; each 'helmsman-doctor --problems'; show_each
+}
+
 [ $# -gt 0 ] || usage
 cmd=$1; shift
 case $cmd in
-  list|add|remove|run) "cmd_$cmd" "$@" ;;
+  list|add|remove|run|status|doctor) "cmd_$cmd" "$@" ;;
   *) usage ;;
 esac
