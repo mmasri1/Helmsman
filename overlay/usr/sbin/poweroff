@@ -1,3 +1,2 @@
 #!/bin/sh
-echo poweroff > /run/helmsman-shutdown
-exec s6-svscanctl -t /run/service
+exec helmsman-shutdown poweroff "$@"

@@ -1,0 +1,208 @@
+#!/bin/sh
+# helmsman-shutdown: stop the pods properly, then the machine.
+#
+#   helmsman-shutdown reboot|poweroff|halt [--now]   # what the commands of these names run; --now: do not wait for pods
+#   helmsman-shutdown status                         # the pods' containers and how long each may take to stop
+#
+# The kubelet can only delay a shutdown through systemd-logind, which this OS does not have, so
+# this does the kubelet's part. In the background, whatever becomes of the caller's session:
+#  1. the kubelet stops, so that it does not start again what is stopped here, and the node
+#     reports not ready (helmsman-drain offline), so that Services stop sending it traffic,
+#  2. every container gets its preStop hook, its stop signal, and SIGKILL once the pod's
+#     terminationGracePeriodSeconds are over. Pods on the host's network go last: the network
+#     add-on and kube-proxy are among them, and the others need those until they are done,
+#  3. containerd stops, then s6 and the rest (stage 3, .s6-svscan/finish).
+# All pods together get SHUTDOWN_TIMEOUT seconds (helmsman-config, default 90; 0 = do not wait).
+# A second call with --now ends the wait. The log is /var/log/helmsman-shutdown.log.
+#
+# A container stopped here was interrupted, but may well exit with 0, and the kubelet would then
+# take the pod of a Job for completed after the reboot. So the exits seen here are taken out of
+# containerd's state again: it finds the containers as after a power cut, and calls them failed.
+set -u
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# Test hooks: HELMSMAN_ROOT prefixes every path; the others stand in for what they name.
+R=${HELMSMAN_ROOT-}
+MODE=$R/run/helmsman-shutdown
+W=$R/run/helmsman/shutdown
+LOG=$R/var/log/helmsman-shutdown.log
+CONSOLE=${HELMSMAN_CONSOLE:-/dev/console}
+CTR=${HELMSMAN_CTR:-ctr}
+DRAIN=${HELMSMAN_DRAIN:-helmsman-drain}
+SVC_DOWN=${HELMSMAN_SVC_DOWN:-svc_down}
+STAGE3=${HELMSMAN_STAGE3:-s6-svscanctl -t /run/service}
+
+die() { echo "helmsman-shutdown: $*" >&2; exit 1; }
+usage() { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+say() {
+  echo "helmsman-shutdown: $*"
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$LOG" 2>/dev/null
+}
+svc_down() { [ ! -d "/run/service/$1" ] || s6-svc -wD -T 20000 -d "/run/service/$1"; }
+now() { cut -d. -f1 /proc/uptime; }   # not the clock, which may be set meanwhile
+ctr_() { timeout 20 $CTR -n k8s.io "$@" </dev/null; }
+
+limit() {
+  t=$(sh "${HELMSMAN_CONFIG:-/usr/sbin/helmsman-config}" get SHUTDOWN_TIMEOUT 2>/dev/null)
+  echo "${t:-90}"
+}
+
+# One JSON line per running container of a pod, from what the kubelet and CNI told containerd.
+containers() { # DIR for temporary files
+  ctr_ task ls 2>"$1/err" | awk '$3 == "RUNNING" { print $1, $2 }' > "$1/tasks"
+  [ ! -s "$1/err" ] || return 1
+  mkdir -p "$1/info"
+  # In parallel: a full node has a few hundred.
+  cut -d' ' -f1 "$1/tasks" | xargs -r -P 8 -I{} \
+    sh -c 'timeout 20 '"$CTR"' -n k8s.io container info "$1" > "$2/info/$1" 2>/dev/null </dev/null' - {} "$1"
+  while read -r id pid; do
+    [ ! -s "$1/info/$id" ] || jq -c --argjson pid "$pid" '{pid: $pid, info: .}' "$1/info/$id"
+  done < "$1/tasks" | jq -c -s '
+    def meta(k): .info.Extensions[k].value | @base64d | fromjson | .Metadata;
+    (map(select(.info.Labels["io.cri-containerd.kind"] == "sandbox")
+         | {key: .info.ID, value: meta("io.cri-containerd.sandbox.metadata")}) | from_entries) as $pods
+    | .[] | select(.info.Labels["io.cri-containerd.kind"] == "container") | .pid as $pid
+    | meta("io.cri-containerd.container.metadata") | $pods[.SandboxID] as $p | (.Config.annotations // {}) as $a
+    | {id: .ID, pid: $pid, name: "\($p.Config.metadata.namespace)/\($p.Config.metadata.name)/\(.Config.metadata.name)",
+       last: ($p.Config.linux.security_context.namespace_options.network == 2),
+       grace: ($a["io.kubernetes.pod.terminationGracePeriod"] // "30" | tonumber),
+       signal: (if (.StopSignal // "") == "" then "SIGTERM" else .StopSignal end),
+       hook: ($a["io.kubernetes.container.preStopHandler"] // "null" | fromjson),
+       ports: ($a["io.kubernetes.container.ports"] // "[]" | fromjson),
+       ip: ($p.IP // "")}'
+}
+field() { echo "$c" | jq -r ".$1"; }
+
+# The container's preStop hook; its own output goes nowhere, as with the kubelet.
+hook() {
+  case $(echo "$c" | jq -r '.hook | keys[0]') in
+    exec)
+      # ctr runs it with the container's own user, environment and directory.
+      eval "set -- $(echo "$c" | jq -r '.hook.exec.command | @sh')"
+      $CTR -n k8s.io task exec --exec-id "prestop-$$" "$id" "$@" ;;
+    httpGet)
+      eval "set -- $(echo "$c" | jq -r '. as $c | .hook.httpGet
+        | (.port | tostring) as $port | ($c.ports | map(select(.name == $port) | .containerPort) | first // $port) as $n
+        | (if (.host // "") != "" then .host elif $c.ip != "" then $c.ip else "127.0.0.1" end) as $h
+        | [(.httpHeaders // [])[] | "-H", "\(.name): \(.value)"]
+          + ["\(.scheme // "HTTP" | ascii_downcase)://\(if $h | contains(":") then "[\($h)]" else $h end):\($n)/\(.path // "" | ltrimstr("/"))"]
+        | @sh')"
+      curl -sfgk "$@" ;;
+    sleep) sleep "$(field hook.sleep.seconds)" ;;
+    *) return 0 ;;
+  esac </dev/null >/dev/null 2>&1
+}
+
+gone() { [ ! -d "/proc/$pid" ]; }
+# Wait until the container is gone (or, with a PID, until that process of ours is), or time is up.
+wait_gone() { # UNTIL [PID]
+  while ! gone; do
+    [ -z "${2-}" ] || kill -0 "$2" 2>/dev/null || return 0
+    [ ! -e "$W/now" ] && [ "$(now)" -lt "$1" ] || return 1
+    sleep 0.3
+  done
+}
+
+stop_container() { # JSON END: by its pod's grace period, but never after END
+  c=$1 id=$(field id) pid=$(field pid) name=$(field name) grace=$(field grace)
+  start=$(now) end=$((start + grace))
+  [ "$end" -le "$2" ] || end=$2
+  if [ "$(field hook)" != null ]; then
+    hook & h=$!
+    if wait_gone "$end" "$h"; then
+      wait "$h" || gone || say "$name: its preStop hook failed"
+    else
+      say "$name: its preStop hook did not finish in time"
+      # As with the kubelet, a slow hook still leaves the signal a moment.
+      end=$((end + 2))
+    fi
+  fi
+  gone || ctr_ task kill -s "$(field signal)" "$id" >/dev/null 2>&1
+  if wait_gone "$end"; then say "$name: stopped after $(($(now) - start))s"; return; fi
+  ctr_ task kill -a -s SIGKILL "$id" >/dev/null 2>&1 || ctr_ task kill -s SIGKILL "$id" >/dev/null 2>&1
+  say "$name: killed after $(($(now) - start))s"
+}
+
+status_file() { for f in "$R"/var/lib/containerd/io.containerd.*.cri/containers/"$1"/status; do [ ! -f "$f" ] || echo "$f"; done; }
+
+stop_pods() {
+  total=$(limit)
+  if [ "$total" = 0 ] || [ -e "$W/now" ]; then say "not waiting for pods"; return; fi
+  containers "$W" > "$W/list" || { say "containerd does not answer: the pods are not stopped first"; return; }
+  n=$(wc -l < "$W/list")
+  [ "$n" -gt 0 ] || { say "no pods run"; return; }
+  say "stopping $n container(s), for up to ${total}s"
+  mkdir -p "$W/status"
+  for id in $(jq -r .id "$W/list"); do
+    f=$(status_file "$id"); [ -z "$f" ] || cp "$f" "$W/status/$id"
+  done
+  end=$(($(now) + total))
+  # Whatever the others do, the ones on the host's network keep a part of the time.
+  part=$((total / 5)); [ "$part" -le 10 ] || part=10
+  for last in false true; do
+    jq -c "select(.last == $last)" "$W/list" > "$W/list.$last"
+    until=$end
+    [ "$last" = true ] || ! grep -q '"last":true' "$W/list" || until=$((end - part))
+    while IFS= read -r line; do stop_container "$line" "$until" & done < "$W/list.$last"
+    wait
+  done
+}
+forget_exits() { # once containerd is down
+  for f in "$W"/status/*; do
+    [ -f "$f" ] || continue
+    to=$(status_file "${f##*/}")
+    [ -z "$to" ] || { cp "$f" "$to.new" && mv "$to.new" "$to"; }
+  done
+}
+
+cmd_run() { # in the background; whatever goes wrong, the machine must go down
+  trap '' HUP INT TERM
+  [ ! -s "$LOG" ] || { tail -n 500 "$LOG" > "$LOG.new" && mv "$LOG.new" "$LOG"; }
+  say "$(cat "$MODE")"
+  # Nor may an update start, or a drained node take pods again, while the pods stop.
+  for s in update-agent helmsman-health kubelet; do $SVC_DOWN "$s"; done
+  timeout 15 $DRAIN offline & o=$!
+  stop_pods
+  wait "$o"
+  $SVC_DOWN containerd && forget_exits
+  say "pods are done, going down"
+  sync
+  $STAGE3
+}
+
+cmd_down() { # MODE [--now]
+  mode=$1 skip=; shift
+  for a in "$@"; do
+    case $a in --now|-f|--force) skip=1 ;; *) die "unknown argument: $a" ;; esac
+  done
+  mkdir -p "$R/run/helmsman" "${LOG%/*}"
+  if ! mkdir "$W" 2>/dev/null; then
+    if [ -z "$skip" ]; then
+      echo "helmsman-shutdown: already going down ($(cat "$MODE" 2>/dev/null)); $mode --now does not wait for the pods"
+      return
+    fi
+    echo "$mode" > "$MODE"; : > "$W/now"
+    echo "helmsman-shutdown: not waiting for the pods any longer"
+    return
+  fi
+  echo "$mode" > "$MODE"
+  [ -z "$skip" ] || : > "$W/now"
+  [ -n "$skip" ] || echo "helmsman-shutdown: $mode once the pods have stopped, in $(limit)s at most ($mode --now does not wait)"
+  # The caller's locks stay held (inherited), so nothing else starts before the machine is down.
+  setsid sh "$0" run </dev/null >>"$CONSOLE" 2>&1 &
+}
+
+cmd_status() {
+  t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+  containers "$t" > "$t/list" || die "containerd does not answer: $(head -1 "$t/err")"
+  echo "TIMEOUT=$(limit)"
+  jq -rs 'sort_by(.last, .name)[] | [.name, "\(.grace)s", .signal, (if .hook then "preStop:\(.hook | keys[0])" else "-" end), (if .last then "last" else "first" end)] | join("  ")' "$t/list"
+}
+
+cmd=${1-}; [ $# -gt 0 ] && shift
+case $cmd in
+  reboot|poweroff|halt) cmd_down "$cmd" "$@" ;;
+  status) [ $# -eq 0 ] || usage; cmd_status ;;
+  run) [ -d "$W" ] || usage; cmd_run ;;
+  *) usage ;;
+esac
