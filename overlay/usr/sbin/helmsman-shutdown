@@ -26,7 +26,7 @@ R=${HELMSMAN_ROOT-}
 MODE=$R/run/helmsman-shutdown
 W=$R/run/helmsman/shutdown
 LOG=$R/var/log/helmsman-shutdown.log
-CONSOLE=${HELMSMAN_CONSOLE:-/dev/console}
+CONSOLES=
 CTR=${HELMSMAN_CTR:-ctr}
 DRAIN=${HELMSMAN_DRAIN:-helmsman-drain}
 SVC_DOWN=${HELMSMAN_SVC_DOWN:-svc_down}
@@ -35,7 +35,7 @@ STAGE3=${HELMSMAN_STAGE3:-s6-svscanctl -t /run/service}
 die() { echo "helmsman-shutdown: $*" >&2; exit 1; }
 usage() { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 say() {
-  echo "helmsman-shutdown: $*"
+  for t in $CONSOLES; do echo "helmsman-shutdown: $*" >> "$t"; done 2>/dev/null
   echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$LOG" 2>/dev/null
 }
 svc_down() { [ ! -d "/run/service/$1" ] || s6-svc -wD -T 20000 -d "/run/service/$1"; }
@@ -157,6 +157,10 @@ forget_exits() { # once containerd is down
 
 cmd_run() { # in the background; whatever goes wrong, the machine must go down
   trap '' HUP INT TERM
+  # The screen and the serial port: /dev/console is only one of them. Not one that blocks.
+  for t in ${HELMSMAN_CONSOLE:-$(sed 's/[^ ]*/\/dev\/&/g' /sys/class/tty/console/active)}; do
+    ! timeout 2 sh -c ': >> "$1"' - "$t" 2>/dev/null || CONSOLES="$CONSOLES $t"
+  done
   [ ! -s "$LOG" ] || { tail -n 500 "$LOG" > "$LOG.new" && mv "$LOG.new" "$LOG"; }
   say "$(cat "$MODE")"
   # Nor may an update start, or a drained node take pods again, while the pods stop.
@@ -189,7 +193,7 @@ cmd_down() { # MODE [--now]
   [ -z "$skip" ] || : > "$W/now"
   [ -n "$skip" ] || echo "helmsman-shutdown: $mode once the pods have stopped, in $(limit)s at most ($mode --now does not wait)"
   # The caller's locks stay held (inherited), so nothing else starts before the machine is down.
-  setsid sh "$0" run </dev/null >>"$CONSOLE" 2>&1 &
+  setsid sh "$0" run </dev/null >/dev/null 2>&1 &
 }
 
 cmd_status() {
