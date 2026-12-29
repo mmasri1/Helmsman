@@ -16,6 +16,7 @@ A tiny, read-only Debian-based OS whose only job is to run Kubernetes pods.
 - Pods without a cluster: put a manifest on a node, or in the image, and it runs there
 - Self-checks: one command says what is wrong with a node, and the cluster sees it as a node condition
 - Resets: take a node out of its cluster, or make the machine as new, with one command
+- Many nodes from one place: status, settings, and rolling reboots and updates over SSH, from your own machine
 - One image for every machine: per-machine settings are kept on `/var`
 - Rotated service logs, key-only SSH, and a watchdog that resets a hung node
 
@@ -151,6 +152,22 @@ kubectl get nodes -o custom-columns='NODE:.metadata.name,HEALTHY:.status.conditi
 It is `False` when a check failed; warnings leave it `True` and are in the message. Kubernetes does not act on it. A node that is down cannot report, so look at `Ready` too.
 
 The bundle leaves out private keys, registry passwords, the join token and pod logs, and blanks what looks like a token or password in the other logs. It does show addresses, host names and the pods' names and images: look through it before you send it to anyone.
+
+## Many nodes
+`scripts/helmsman-fleet.sh` runs on your own machine and reaches the nodes over SSH, so each needs your [SSH key](#machine-settings):
+```sh
+scripts/helmsman-fleet.sh add edge-7 192.168.1.20 lab        # name, address[:port], groups
+scripts/helmsman-fleet.sh status                             # version, uptime and health of all nodes
+scripts/helmsman-fleet.sh doctor @lab                        # what is wrong on each node of a group
+scripts/helmsman-fleet.sh run edge-7,edge-8 helmsman-pod list
+scripts/helmsman-fleet.sh set all NTP=pool.ntp.org           # applies on the next boot
+scripts/helmsman-fleet.sh pod @lab web.yaml
+scripts/helmsman-fleet.sh reboot @lab
+scripts/helmsman-fleet.sh update all https://updates.example/helmsman-root.ext4   # or --channel
+```
+`reboot` and `update` ask first, then take one node at a time: drain it, reboot it, and wait until it is healthy, ready and takes pods again. An update must also be kept by the node. The first node with a problem, or one that falls back to its old OS, stops everything, and the nodes after it are not touched. `WAIT` is how many seconds a node gets to come back (default 1800).
+
+The nodes are listed in `fleet.conf`, in the current directory or in `~/.config/helmsman`. A node seen for the first time is trusted and remembered in your `known_hosts`. `HELMSMAN_SSH_OPTS="-J jumphost"` passes options to ssh.
 
 ## Leaving a cluster and factory reset
 ```sh
