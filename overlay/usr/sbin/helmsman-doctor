@@ -2,6 +2,8 @@
 # helmsman-doctor: what is wrong with this node, and what to do about it.
 #
 #   helmsman-doctor [check] [--problems]   # run every check; --problems leaves out what is fine
+#   helmsman-doctor report                 # check, and tell the cluster: the node's HelmsmanHealthy condition
+#   helmsman-doctor watch                  # run by the doctor service: report every DOCTOR_INTERVAL minutes
 #
 # One line per check: ok, warn (works, but look at it) or FAIL (the node cannot do its job), with
 # what to do under it. The exit status is 1 when a check failed, and 0 otherwise.
@@ -9,6 +11,10 @@
 #
 # It does not say which OS slot is on trial: helmsman-update status mounts the boot partition for
 # that, which must not happen while an update is being installed.
+#
+# On a node that joined a cluster, the doctor service keeps the condition HelmsmanHealthy up to
+# date (kubectl describe node): False when a check failed, True with the reason Warnings or
+# AllChecksPassed otherwise. It is for people and alerts; Kubernetes itself does not act on it.
 set -u
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -23,7 +29,7 @@ REGISTRY=${HELMSMAN_REGISTRY:-helmsman-registry}
 WATCHDOG=${HELMSMAN_WATCHDOG:-helmsman-watchdog}
 
 die() { echo "helmsman-doctor: $*" >&2; exit 1; }
-usage() { sed -n '2,4p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # Checks print "LEVEL|NAME|WHAT|WHAT TO DO" lines.
 tell() { l=$1 n=$2 w=$3; shift 3; printf '%s|%s|%s|%s\n' "$l" "$n" "$(printf '%s' "$w" | tr '\n|' ' /')" "$*"; }
@@ -200,9 +206,46 @@ cmd_check() {
   [ "$f" = 0 ]
 }
 
+cmd_report() {
+  RESULT=$(run_checks)
+  # Services going down for a reboot are not a problem to report.
+  [ ! -e "$R/run/helmsman-shutdown" ] || return 0
+  problems=$(printf '%s\n' "$RESULT" | grep -v '^ok|')
+  # Which checks, without the details that differ each time: log when that changes, not every time.
+  now=$(printf '%s\n' "$problems" | cut -d'|' -f1,2)
+  state=$R/run/helmsman/doctor.state
+  mkdir -p "${state%/*}"
+  if [ ! -f "$state" ] || [ "$now" != "$(cat "$state")" ]; then
+    if [ -z "$problems" ]; then echo "helmsman-doctor: nothing wrong"
+    else printf '%s\n' "$problems" | awk -F'|' '{ printf "helmsman-doctor: %s %s: %s\n", $1, $2, $3 }'; fi
+    printf '%s\n' "$now" > "$state"
+  fi
+  if [ "$(count FAIL)" != 0 ]; then status=False reason=ChecksFailed
+  elif [ -n "$problems" ]; then status=True reason=Warnings
+  else status=True reason=AllChecksPassed; fi
+  message=$(printf '%s\n' "$problems" | sort -t'|' -k1,1 | awk -F'|' '$2 { printf "%s%s: %s", sep, $2, $3; sep = "; " }' | cut -c1-1000)
+  timeout 90 $DRAIN condition HelmsmanHealthy "$status" "$reason" "${message:-nothing wrong}"
+}
+
+# As in helmsman-update agent: s6 stops only this process and then waits for its log pipe to
+# close, so children run in the background and go down with it.
+watch_run() { "$@" & wait $!; }
+cmd_watch() {
+  trap 'trap "" TERM; kill -TERM 0; exit 0' TERM
+  watch_run sleep 120   # let the services and the cluster connection come up first
+  while :; do
+    i=$($CONFIG get DOCTOR_INTERVAL 2>/dev/null); i=${i:-5}
+    if [ "$i" = 0 ]; then watch_run sleep 300; continue; fi   # it may be switched on again
+    watch_run sh "$0" report
+    watch_run sleep $((i * 60))
+  done
+}
+
 cmd=check
 case ${1-} in ''|--problems) ;; *) cmd=$1; shift ;; esac
 case $cmd in
   check) cmd_check "$@" ;;
+  report) [ $# -eq 0 ] || usage; cmd_report ;;
+  watch) [ $# -eq 0 ] || usage; cmd_watch ;;
   *) usage ;;
 esac

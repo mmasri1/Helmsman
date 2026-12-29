@@ -1,0 +1,5 @@
+#!/bin/sh
+exec 2>&1
+# The node checks itself (helmsman-doctor watch) every DOCTOR_INTERVAL minutes, logs what changed,
+# and on a joined node keeps the HelmsmanHealthy condition up to date.
+exec helmsman-doctor watch
