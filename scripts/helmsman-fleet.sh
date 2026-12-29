@@ -7,6 +7,8 @@
 #   helmsman-fleet.sh run NODES COMMAND...          # run a command on each node, all at once
 #   helmsman-fleet.sh status [NODES]                # version, uptime and health of each node
 #   helmsman-fleet.sh doctor [NODES]                # what helmsman-doctor finds wrong on each node
+#   helmsman-fleet.sh set NODES KEY=VALUE...        # machine settings, as helmsman-config set
+#   helmsman-fleet.sh pod NODES FILE...             # run these pods on each node, as helmsman-pod add
 #
 # NODES is all, a name, a @group, or several of them: edge-1,@lab
 #
@@ -25,7 +27,7 @@ SSH=${HELMSMAN_SSH:-ssh}        # tests put a stand-in here
 
 die() { echo "helmsman-fleet: $*" >&2; exit 1; }
 say() { echo "helmsman-fleet: $*"; }
-usage() { sed -n '4,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '4,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 if [ -n "${HELMSMAN_FLEET-}" ]; then FLEET=$HELMSMAN_FLEET
 elif [ -f fleet.conf ]; then FLEET=fleet.conf
@@ -173,9 +175,37 @@ cmd_doctor() {
   select_nodes "${1:-all}"; each 'helmsman-doctor --problems'; show_each
 }
 
+several() { [ "$(wc -l <<< "$SELECTED")" -gt 1 ]; }
+cmd_set() {
+  [ $# -ge 2 ] || usage
+  select_nodes "$1"; shift
+  local a
+  for a in "$@"; do
+    case $a in
+      HOSTNAME=*|ADDRESS=*) ! several || die "${a%%=*} is different on every machine: set it on one node at a time" ;;
+      *=*) ;;
+      *) die "expected KEY=VALUE, got '$a'" ;;
+    esac
+  done
+  # Each node checks them itself, and changes nothing if one is wrong.
+  each "$(quoted helmsman-config set "$@")"; show_each
+}
+cmd_pod() {
+  [ $# -ge 2 ] || usage
+  select_nodes "$1"; shift
+  local f here ok=0
+  here=$(dirname "$0")/../overlay/usr/sbin/helmsman-pod
+  for f in "$@"; do [ -r "$f" ] || die "cannot read $f"; done
+  # Mistakes are found here, before the first node gets anything. (The notes about a missing pod
+  # network are for the nodes to make: they know whether they are in a cluster.)
+  if [ -f "$here" ]; then sh "$here" check "$@" >/dev/null 2> "$T/check" || { cat "$T/check" >&2; die "nothing was changed"; }; fi
+  for f in "$@"; do each 'helmsman-pod add -' "$f"; show_each || ok=1; done
+  return $ok
+}
+
 [ $# -gt 0 ] || usage
 cmd=$1; shift
 case $cmd in
-  list|add|remove|run|status|doctor) "cmd_$cmd" "$@" ;;
+  list|add|remove|run|status|doctor|set|pod) "cmd_$cmd" "$@" ;;
   *) usage ;;
 esac
