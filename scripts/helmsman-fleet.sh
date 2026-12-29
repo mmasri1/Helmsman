@@ -4,6 +4,7 @@
 #   helmsman-fleet.sh list [NODES]                  # the nodes in the list, with address and groups
 #   helmsman-fleet.sh add NAME ADDRESS[:PORT] [GROUP,...]   # put a node in the list, or change it
 #   helmsman-fleet.sh remove NAME                   # take it off the list; the node itself is left alone
+#   helmsman-fleet.sh run NODES COMMAND...          # run a command on each node, all at once
 #
 # NODES is all, a name, a @group, or several of them: edge-1,@lab
 #
@@ -22,7 +23,7 @@ SSH=${HELMSMAN_SSH:-ssh}        # tests put a stand-in here
 
 die() { echo "helmsman-fleet: $*" >&2; exit 1; }
 say() { echo "helmsman-fleet: $*"; }
-usage() { sed -n '4,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '4,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 if [ -n "${HELMSMAN_FLEET-}" ]; then FLEET=$HELMSMAN_FLEET
 elif [ -f fleet.conf ]; then FLEET=fleet.conf
@@ -94,9 +95,50 @@ cmd_remove() {
   say "$1 is off the list; the node itself was not changed"
 }
 
+# on ADDRESS COMMAND: run a shell command line as root on a node.
+on() {
+  local host=${1%:*} port=22
+  case $1 in *:*) port=${1##*:} ;; esac
+  # shellcheck disable=SC2086
+  $SSH -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+    -o StrictHostKeyChecking=accept-new ${HELMSMAN_SSH_OPTS-} -p "$port" "root@$host" "$2"
+}
+quoted() { local s; printf -v s '%q ' "$@"; echo "${s% }"; }
+
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+# each COMMAND [FILE]: run it on every selected node, PARALLEL at a time, with FILE as its input.
+# What it prints goes to $T/NAME.out, errors to $T/NAME.err and the exit status to $T/NAME.rc.
+each() {
+  local n a g i=0
+  while read -r n a g; do
+    { rc=0; on "$a" "$1" < "${2:-/dev/null}" > "$T/$n.out" 2> "$T/$n.err" || rc=$?; echo "$rc" > "$T/$n.rc"; } &
+    i=$((i + 1))
+    [ $((i % PARALLEL)) -ne 0 ] || wait
+  done <<< "$SELECTED"
+  wait
+}
+rc_of() { cat "$T/$1.rc"; }
+# Print what each node said, with its name in front. Fails when one of them failed.
+show_each() {
+  local n a g bad=
+  while read -r n a g; do
+    cat "$T/$n.out" "$T/$n.err" | sed "s/^/$n: /"
+    [ "$(rc_of "$n")" = 0 ] || bad="$bad $n"
+  done <<< "$SELECTED"
+  [ -z "$bad" ] || { echo "helmsman-fleet: failed on:$bad" >&2; return 1; }
+}
+
+cmd_run() {
+  [ $# -ge 2 ] || usage
+  select_nodes "$1"; shift
+  # One word is a command line for the shell there, several are a command and its arguments.
+  if [ $# -eq 1 ]; then each "$1"; else each "$(quoted "$@")"; fi
+  show_each
+}
+
 [ $# -gt 0 ] || usage
 cmd=$1; shift
 case $cmd in
-  list|add|remove) "cmd_$cmd" "$@" ;;
+  list|add|remove|run) "cmd_$cmd" "$@" ;;
   *) usage ;;
 esac
