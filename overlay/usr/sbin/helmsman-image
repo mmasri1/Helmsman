@@ -12,7 +12,7 @@
 # with images for amd64. Its images need their names: save them by name, not by id.
 #
 # The archives stay in /var/lib/helmsman/images, next to what containerd makes of them, so an image
-# takes its space about twice. In return they outlive helmsman-reset cluster, and go along with
+# takes about three times its size (less if the archive is gzipped). In return they outlive helmsman-reset cluster, and go along with
 # helmsman-disk install. Loaded images are pinned: the kubelet never removes them to make space.
 #
 # An image with the tag latest, or none, is asked for at the registry each time a container starts,

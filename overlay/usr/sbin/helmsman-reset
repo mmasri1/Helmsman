@@ -7,7 +7,8 @@
 #
 # `cluster` removes the kubelet's state and certificates, join.env, what the network add-on
 # installed, and all containers, images and pod logs. The machine settings, SSH keys, registry
-# settings, service logs, and what pods wrote elsewhere on the host stay.
+# settings, service logs, and what pods wrote elsewhere on the host stay. So do the archives of
+# helmsman-image, which are loaded again at that boot.
 # `factory` erases everything on /var, also what pods wrote there through hostPath volumes, and
 # puts back the /var the OS was built with. --keep-settings keeps machine.conf, the SSH keys and
 # host keys, registries.conf, update.conf and the list of failed updates, but never the cluster.

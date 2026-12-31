@@ -14,6 +14,7 @@ A tiny, read-only Debian-based OS whose only job is to run Kubernetes pods.
 - Private registries: mirrors, private CAs and logins, so a node can run without Internet access
 - Boots on BIOS and UEFI, fills the disk it is on, and installs itself from a USB stick
 - Pods without a cluster: put a manifest on a node, or in the image, and it runs there
+- Images without a registry: keep container images on a node, or in the image, and pods start with no network at all
 - Self-checks: one command says what is wrong with a node, and the cluster sees it as a node condition
 - Resets: take a node out of its cluster, or make the machine as new, with one command
 - Many nodes from one place: status, settings, and rolling reboots and updates over SSH, from your own machine
@@ -44,7 +45,7 @@ Boot the machine from the stick, log in on the screen or the serial console, and
 helmsman-disk list                                             # which disks would do, and why not the others
 helmsman-disk install /dev/nvme0n1 --set HOSTNAME=edge-7       # erases it, after asking for its name
 ```
-The disk gets the running OS and the stick's settings, SSH keys, [pods](#pods-without-a-cluster) and `join.env`; `--set` changes [machine settings](#machine-settings) on the way, so one stick does for many machines. Logs, images and the kubelet's certificate stay behind. Then power off, take out the stick and boot. A stick with a `join.env` joins the cluster itself when it boots, so leave that out of the image and run `helmsman-join` after installing if you do not want that.
+The disk gets the running OS and the stick's settings, SSH keys, [pods](#pods-without-a-cluster), [kept images](#images-without-a-registry) and `join.env`; `--set` changes [machine settings](#machine-settings) on the way, so one stick does for many machines. Logs, other images and the kubelet's certificate stay behind. Then power off, take out the stick and boot. A stick with a `join.env` joins the cluster itself when it boots, so leave that out of the image and run `helmsman-join` after installing if you do not want that.
 
 Secure Boot has to be off. Hardware that needs firmware files from Debian's `non-free-firmware` is not supported yet.
 
@@ -83,6 +84,27 @@ These are the kubelet's static pods, so:
 - `helmsman-reset cluster` keeps them, `helmsman-reset factory` removes them, also with `--keep-settings`.
 
 Manifests are kept in `/var/lib/helmsman/pods`, readable by root only. Images from a private registry need the [node's login](#private-registries-and-mirrors).
+
+## Images without a registry
+A node can keep container images itself, for a site without Internet access or a pod that must start whatever the network does. Save them where there is a registry, by name and for amd64:
+```sh
+docker pull --platform linux/amd64 nginx:1.27
+docker pull --platform linux/amd64 registry.k8s.io/pause:3.10
+docker save nginx:1.27 registry.k8s.io/pause:3.10 | gzip > web.tar.gz
+```
+Then give them to a node, or to every machine from an image:
+```sh
+ssh root@NODE helmsman-image add - < web.tar.gz
+helmsman-image list                  # on the node: loaded or not, size, archive
+helmsman-image missing               # what its own pods need that is not kept here
+PODS=web.yaml IMAGES=web.tar.gz scripts/make-image.sh   # IMAGES also takes a directory
+```
+Every pod also needs the pause image, so keep that one too; `missing` and `make-image.sh` tell you when it is not there. The images are loaded on the first boot, before the pods start.
+
+- An image tagged `latest`, or not at all, is asked for at the registry at every start. Use another tag, or set `imagePullPolicy: IfNotPresent` in the pod. A pod that names its image by digest (`@sha256:...`) does not find it here.
+- The kubelet does not remove these images to make space. The archive stays on the node too, so an image takes about three times its size on `/var`. If the build says they do not fit, raise `SIZE` (default 4G).
+- A new archive with the same names replaces the old one. `helmsman-image remove NAME` stops keeping an archive, with everything in it.
+- `helmsman-reset cluster` keeps them and loads them again, `helmsman-reset factory` removes them, also with `--keep-settings`.
 
 ## Signed updates
 Make a key pair once, build the image with the public key, and sign each update with the private key:
@@ -143,7 +165,7 @@ helmsman-doctor                      # every check, with what to do about each p
 helmsman-doctor bundle               # logs, settings and state in one .tar.gz
 ssh root@NODE helmsman-doctor bundle - > node.tar.gz
 ```
-It looks at the disk, memory, settings, network, clock, services, containerd, the kubelet, the cluster connection and its certificate, the pods of `helmsman-pod`, updates, and how the last boot ended. It changes nothing, and exits with 1 when a check failed.
+It looks at the disk, memory, settings, network, clock, services, containerd, the images of `helmsman-image`, the kubelet, the cluster connection and its certificate, the pods of `helmsman-pod`, updates, and how the last boot ended. It changes nothing, and exits with 1 when a check failed.
 
 The `doctor` service does the same every `DOCTOR_INTERVAL` minutes (default 5, `0` turns it off) and logs what changed (`helmsman-logs doctor`). On a joined node it also sets the node condition `HelmsmanHealthy`, so the whole cluster can be seen at once:
 ```sh
@@ -161,6 +183,7 @@ scripts/helmsman-fleet.sh status                             # version, uptime a
 scripts/helmsman-fleet.sh doctor @lab                        # what is wrong on each node of a group
 scripts/helmsman-fleet.sh run edge-7,edge-8 helmsman-pod list
 scripts/helmsman-fleet.sh set all NTP=pool.ntp.org           # applies on the next boot
+scripts/helmsman-fleet.sh image @lab web.tar.gz
 scripts/helmsman-fleet.sh pod @lab web.yaml
 scripts/helmsman-fleet.sh reboot @lab
 scripts/helmsman-fleet.sh update all https://updates.example/helmsman-root.ext4   # or --channel
@@ -177,7 +200,7 @@ helmsman-reset factory --keep-settings    # the same, but keep network, SSH, reg
 ```
 Each asks for the machine's host name (skip that with `--yes`), drains the node and reboots. The files are removed during that boot, before anything uses them; a power cut only makes it start again. `--force` goes on when the pods cannot leave or the cluster no longer answers.
 
-`cluster` removes the credentials, `join.env`, network add-on files, containers, images and pod logs. It leaves files that pods wrote elsewhere through `hostPath` volumes; `factory` removes those too. Without `--keep-settings` the machine comes back with DHCP and no SSH, so only do that where you can reach its console.
+`cluster` removes the credentials, `join.env`, network add-on files, containers, pod logs and images, except the [kept ones](#images-without-a-registry). It leaves files that pods wrote elsewhere through `hostPath` volumes; `factory` removes those too. Without `--keep-settings` the machine comes back with DHCP and no SSH, so only do that where you can reach its console.
 
 A node may not delete itself from the cluster, so do that before it joins again: `kubectl delete node NAME`. Settings [baked into the image](#settings-baked-into-an-image) do not come back. `/var/log/helmsman-reset.log` says what was done.
 
