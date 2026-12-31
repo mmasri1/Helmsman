@@ -33,6 +33,7 @@ CONFIG=${HELMSMAN_CONFIG:-helmsman-config}
 DRAIN=${HELMSMAN_DRAIN:-helmsman-drain}
 REGISTRY=${HELMSMAN_REGISTRY:-helmsman-registry}
 POD=${HELMSMAN_POD:-helmsman-pod}
+IMAGE=${HELMSMAN_IMAGE:-helmsman-image}
 WATCHDOG=${HELMSMAN_WATCHDOG:-helmsman-watchdog}
 
 die() { echo "helmsman-doctor: $*" >&2; exit 1; }
@@ -172,6 +173,18 @@ check_cluster() {
   else ok cluster "node $node is ready"; fi
 }
 
+check_images() { # the ones of helmsman-image; the kubelet looks after the others
+  [ -n "$(ls "$H/images" 2>/dev/null)" ] || return 0
+  # STATE SIZE ARCHIVE IMAGE
+  st=$(timeout --foreground 90 $IMAGE list 2>/dev/null | tail -n +2)
+  [ -n "$st" ] || return 0   # only what an interrupted helmsman-image add left
+  lost=$(printf '%s\n' "$st" | awk '$1 == "NotLoaded" { printf "%s%s", sep, $4; sep = ", " }')
+  if printf '%s\n' "$st" | grep -q '^Unknown'; then warn images "cannot tell whether the images kept here are loaded" "helmsman-image list"
+  elif [ -z "$lost" ]; then ok images "$(printf '%s\n' "$st" | wc -l) kept on this node, all loaded"
+  elif [ ! -e "$R/run/helmsman/images.loaded" ]; then warn images "still being loaded: $lost" "helmsman-logs images"
+  else warn images "not loaded: $lost" "helmsman-logs images shows why; is there enough space on /var?"; fi
+}
+
 check_pods() { # the ones of helmsman-pod; the cluster looks after its own
   [ -n "$(ls "$H/pods" 2>/dev/null)" ] || return 0
   st=$(timeout --foreground 60 $POD list 2>/dev/null | tail -n +2)
@@ -203,7 +216,7 @@ check_boot() {
 }
 
 run_checks() {
-  for c in data space memory settings network time services containerd kubelet cluster pods update boot; do "check_$c"; done
+  for c in data space memory settings network time services containerd images kubelet cluster pods update boot; do "check_$c"; done
 }
 count() { printf '%s\n' "$RESULT" | grep -c "^$1|"; }
 
@@ -310,6 +323,8 @@ cmd_bundle() {
   put helmsman/registries $REGISTRY list
   put helmsman/disk helmsman-disk status
   put helmsman/pods $POD list   # not the manifests: they may hold passwords
+  put helmsman/images $IMAGE list
+  put helmsman/images-missing $IMAGE missing
   put helmsman/watchdog $WATCHDOG status
   put helmsman/cluster $DRAIN status
   put_file helmsman/join.env "$H/join.env"
