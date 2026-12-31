@@ -1,0 +1,19 @@
+#!/bin/sh
+exec 2>&1
+# Load the images kept on this node (helmsman-image) that containerd does not have: on the first
+# boot of an image built with some, and after a reset. The kubelet waits for images.loaded, for a while.
+# As in helmsman-doctor watch: children run in the background, and go down with this process.
+trap 'trap "" TERM; kill -TERM 0; exit 0' TERM
+run() { "$@" & wait $!; }
+while [ ! -S /run/containerd/containerd.sock ]; do run sleep 1; done
+while :; do
+  failed=
+  run helmsman-image load || failed=1
+  # Also when it failed: the pods may still get their images from a registry.
+  mkdir -p /run/helmsman; : > /run/helmsman/images.loaded
+  [ -n "$failed" ] || break
+  echo "images: trying again in 10 minutes"
+  run sleep 600
+done
+trap - TERM
+exec sleep infinity

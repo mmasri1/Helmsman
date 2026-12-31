@@ -16,6 +16,15 @@ if [ -f "$ENV" ] && [ ! -f "$BOOTSTRAP" ] && [ ! -f "$KUBECONFIG" ]; then
   HELMSMAN_JOIN_NO_RESTART=1 helmsman-join --from-env || { sleep 10; exit 1; }
 fi
 
+# The images kept on this node come first (the images service), or its pods would go and ask a
+# registry. Not for ever: a large archive on a slow disk must not hold up the whole node, and a new
+# OS on trial has 10 minutes to get healthy.
+i=0
+while [ $i -lt 300 ] && [ ! -e /run/helmsman/images.loaded ] && [ -n "$(ls /var/lib/helmsman/images 2>/dev/null)" ]; do
+  [ $i -gt 0 ] || echo "kubelet: waiting for the images kept on this node (helmsman-logs images)"
+  sleep 1; i=$((i + 1))
+done
+
 # Node name: NODE_NAME from join.env, else the machine's HOSTNAME (helmsman-config), else helmsman.
 # Labels and taints come from machine.conf; the kubelet only applies them when it registers.
 name=$(sed -n 's/^NODE_NAME=//p' "$ENV" 2>/dev/null | tr -d "\"'\r")

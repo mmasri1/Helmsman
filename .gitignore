@@ -11,7 +11,7 @@ SSH.txt
 # Build output
 build/
 out/
-images/
+/images/
 rootfs/
 *.img
 *.qcow2
