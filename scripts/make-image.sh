@@ -43,6 +43,10 @@ REGISTRIES=${REGISTRIES:-}
 # Optional: pods that every machine from this image runs, joined to a cluster or not (helmsman-pod):
 # one manifest, or a directory of *.yaml, *.yml and *.json files with one pod each.
 PODS=${PODS:-}
+# Optional: container images that every machine from this image has from the first boot, without a
+# registry (helmsman-image): one archive as `docker save` writes it, or a directory of *.tar,
+# *.tar.gz and *.tgz files. They go on the data partition: raise SIZE if they do not fit.
+IMAGES=${IMAGES:-}
 # Optional: update keys (Ed25519 public keys from scripts/sign-update.sh keygen; one file, or
 # a directory of *.pub) baked into the read-only root. An image with keys only installs
 # updates signed by one of them, and so does every update made from it.
@@ -75,6 +79,14 @@ if [ -n "$PODS" ]; then
   else pods=("$PODS"); fi
   [ ${#pods[@]} -gt 0 ] || { echo "PODS: no .yaml, .yml or .json file in $PODS" >&2; exit 1; }
   sh overlay/usr/sbin/helmsman-pod check "${pods[@]}" || exit 1
+fi
+images=()
+if [ -n "$IMAGES" ]; then
+  if [ -d "$IMAGES" ]; then
+    for f in "$IMAGES"/*.tar "$IMAGES"/*.tar.gz "$IMAGES"/*.tgz; do [ ! -f "$f" ] || images+=("$f"); done
+  else images=("$IMAGES"); fi
+  [ ${#images[@]} -gt 0 ] || { echo "IMAGES: no .tar, .tar.gz or .tgz file in $IMAGES" >&2; exit 1; }
+  sh overlay/usr/sbin/helmsman-image check "${images[@]}" || exit 1
 fi
 update_keys=()
 if [ -n "$UPDATE_KEYS" ]; then
@@ -171,6 +183,15 @@ if [ ${#pods[@]} -gt 0 ]; then # 0600: a manifest may hold passwords
   sudo env HELMSMAN_ROOT="$MNT" sh overlay/usr/sbin/helmsman-pod add "${pods[@]}" >/dev/null 2>&1 \
     || { echo "PODS: cannot put the pods on the data partition" >&2; exit 1; }
   echo "seeded pods: ${#pods[@]} manifest(s), run on every machine from this image"
+fi
+if [ ${#images[@]} -gt 0 ]; then
+  sudo env HELMSMAN_ROOT="$MNT" sh overlay/usr/sbin/helmsman-image add "${images[@]}" >/dev/null \
+    || { echo "IMAGES: cannot put the images on the data partition ($(df -Ph "$MNT/var" | awk 'NR == 2 { print $4 }') free; SIZE=$SIZE makes the whole image)" >&2; exit 1; }
+  echo "seeded images: ${#images[@]} archive(s), loaded on the first boot"
+  if [ ${#pods[@]} -gt 0 ] && ! missing=$(sudo env HELMSMAN_ROOT="$MNT" sh overlay/usr/sbin/helmsman-image missing); then
+    echo "note: not in IMAGES, so these still come from a registry:" >&2
+    printf '%s\n' "$missing" | sed 's/^/  /' >&2
+  fi
 fi
 
 sudo mount --bind /dev "$MNT/dev"; sudo mount -t devpts devpts "$MNT/dev/pts"
