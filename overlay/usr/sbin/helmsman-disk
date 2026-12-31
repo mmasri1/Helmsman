@@ -14,9 +14,10 @@
 # install is for physical machines: boot from a USB stick, then install onto the internal disk.
 # The disk gets the partitions of the one we booted from under new ids, GRUB for BIOS and UEFI,
 # the running OS in slot A, an empty slot B, and a new /var with this machine's settings: machine.conf,
-# join.env, registries.conf, update.conf, the SSH keys and the pods of helmsman-pod. --set changes settings of the
-# installed system (KEY=VALUE as in helmsman-config), so one stick does for many machines.
-# Images, pods, logs, the SSH host key and the kubelet's certificate are not copied.
+# join.env, registries.conf, update.conf, the SSH keys, the pods of helmsman-pod and the images of
+# helmsman-image. --set changes settings of the installed system (KEY=VALUE as in helmsman-config),
+# so one stick does for many machines. Other images, the cluster's pods, logs, the SSH
+# host key and the kubelet's certificate are not copied.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -173,6 +174,11 @@ cmd_install() {
   done
   why=$(unfit "$dst" "$src")
   [ -z "$why" ] || die "cannot install on $dst: $why"
+  # The images of helmsman-image go along, and are loaded there: about three times their size.
+  kib=$(du -sk "$H/images" 2>/dev/null | cut -f1)
+  need=$(($(sys "$(part "$src" 4)" start) + MIN_DATA + ${kib:-0} * 2 * 3))
+  [ "$(sys "$dst" size)" -ge "$need" ] \
+    || die "cannot install on $dst: with the images kept here (helmsman-image list) it needs $(human "$need"), and has $(human "$(sys "$dst" size)")"
   exec 9> "$R/run/helmsman-update.lock"
   flock -n 9 || die "helmsman-update is running"
   root=$(awk '$2 == "/" { d=$1 } END { print d }' /proc/mounts)
@@ -234,7 +240,7 @@ cmd_install() {
   mkdir -p "$MNT/lib/helmsman"
   kept=
   if [ -f "$T/machine.conf" ]; then install -m 0644 "$T/machine.conf" "$MNT/lib/helmsman/machine.conf"; kept="$kept machine.conf"; fi
-  for f in join.env registries.conf update.conf ssh/authorized_keys $(cd "$H" 2>/dev/null && ls -d pods/* 2>/dev/null); do
+  for f in join.env registries.conf update.conf ssh/authorized_keys $(cd "$H" 2>/dev/null && ls -d pods/* images/* 2>/dev/null); do
     [ -f "$H/$f" ] || continue
     [ "${f%/*}" = "$f" ] || install -d -m 0700 "$MNT/lib/helmsman/${f%/*}"
     cp -p "$H/$f" "$MNT/lib/helmsman/$f"; kept="$kept $f"
