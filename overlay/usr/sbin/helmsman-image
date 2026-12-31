@@ -1,0 +1,266 @@
+#!/bin/sh
+# helmsman-image: container images kept on this node, so that its pods start without a registry.
+#
+#   helmsman-image add FILE|-...         # keep the images in an archive, and load them into containerd
+#   helmsman-image remove NAME|ARCHIVE   # stop keeping an archive; the kubelet may then clean its images up
+#   helmsman-image list                  # the images kept: loaded or not, size, archive
+#   helmsman-image missing               # images that this node's own pods need and that are not kept here
+#   helmsman-image check FILE...         # look archives over without adding them
+#   helmsman-image load                  # run at boot: load what containerd does not have
+#
+# An archive is what `docker save NAME...` writes, or an OCI layout in a tar file, plain or gzipped,
+# with images for amd64. Its images need their names: save them by name, not by id.
+#
+# The archives stay in /var/lib/helmsman/images, next to what containerd makes of them, so an image
+# takes its space about twice. In return they outlive helmsman-reset cluster, and go along with
+# helmsman-disk install. Loaded images are pinned: the kubelet never removes them to make space.
+#
+# An image with the tag latest, or none, is asked for at the registry each time a container starts,
+# unless the pod says imagePullPolicy: IfNotPresent.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# HELMSMAN_ROOT prefixes every path. make-image.sh uses it to put archives on a disk image, where
+# there is no containerd: they are loaded on the first boot. Tests set HELMSMAN_CTR as well.
+R=${HELMSMAN_ROOT-}
+DIR=$R/var/lib/helmsman/images
+PODS=$R/var/lib/helmsman/pods
+CTR=${HELMSMAN_CTR:-ctr}
+LIMIT=1800   # seconds for one archive
+PIN=io.cri-containerd.pinned
+
+die() { echo "helmsman-image: $*" >&2; exit 1; }
+note() { echo "helmsman-image: $*" >&2; }
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+live() { [ -z "$R" ] || [ -n "${HELMSMAN_CTR-}" ]; }
+ctr_() { timeout --foreground 60 $CTR -n k8s.io "$@" < /dev/null; }
+
+# An archive is ID.tar (gzipped or not) and ID.names, the images in it. Without the second, which
+# is written last, it does not count.
+kept() { for f in "$DIR"/*.names; do [ ! -f "$f" ] || echo "$f"; done; }
+
+is_gzip() { [ "$(head -c 2 "$1" | od -An -tx1 | tr -d ' \n')" = 1f8b ]; }
+plain() { if is_gzip "$1"; then gzip -dc "$1"; else cat "$1"; fi; }
+
+# An image name in full, as containerd has it: nginx -> docker.io/library/nginx:latest
+normal() {
+  r=$1
+  case $r in
+    */*) case ${r%%/*} in *.*|*:*|localhost) ;; *) r=docker.io/$r ;; esac ;;
+    *) r=docker.io/library/$r ;;
+  esac
+  case $r in docker.io/*/*) ;; docker.io/*) r=docker.io/library/${r#docker.io/} ;; esac
+  case $r in *@*) ;; *) case ${r##*/} in *:*) ;; *) r=$r:latest ;; esac ;; esac
+  echo "$r"
+}
+
+W=
+workdir() { # WHERE
+  W=$(mktemp -d "$1") || die "cannot make a temporary directory"
+  trap 'rm -rf "$W"' EXIT; trap 'exit 1' INT TERM HUP
+}
+# To change what is kept: one at a time, with room to work on /var, as /tmp is in memory.
+begin() {
+  (umask 022; mkdir -p "${DIR%/*}"); mkdir -p -m 0700 "$DIR"
+  exec 9< "$DIR"
+  flock -n 9 || { note "waiting for another helmsman-image"; flock -w "$LIMIT" 9 || die "another helmsman-image is still running"; }
+  rm -rf "$DIR"/.new.*   # left by a power cut
+  for t in "$DIR"/*.tar; do [ ! -f "$t" ] || [ -f "${t%.tar}.names" ] || rm -f "$t"; done
+  workdir "$DIR/.new.XXXXXX"
+}
+
+# member NAME: how the archive spells it, with or without ./ in front.
+member() { grep -xF -e "$1" -e "./$1" "$W/members" | head -1 | grep .; }
+
+# scan FILE LABEL: the images in it, in $NAMES, or say what is wrong and fail.
+scan() {
+  f=$1 l=$2 NAMES= s=$W/scan
+  [ -s "$f" ] || { note "$l: empty or not there"; return 1; }
+  rm -rf "$s"; mkdir "$s"
+  { ! is_gzip "$f" || gzip -t "$f" 2>/dev/null; } && plain "$f" | tar -tf - > "$W/members" 2>/dev/null \
+    || { note "$l: not a tar archive, or not all of it"; return 1; }
+  set --
+  for m in index.json manifest.json; do ! m=$(member "$m") || set -- "$@" "$m"; done
+  [ $# -gt 0 ] || { note "$l: holds no container images (docker save writes one that does)"; return 1; }
+  plain "$f" | tar -C "$s" --no-same-owner -xf - "$@" 2>/dev/null || { note "$l: cannot be read"; return 1; }
+
+  if [ -f "$s/manifest.json" ]; then
+    # Written by docker: every file it names has to be there, and the images be for this machine.
+    jq -r '.[] | .Config, .Layers[]' "$s/manifest.json" > "$s/files" 2>/dev/null || { note "$l: its manifest.json is not valid"; return 1; }
+    while IFS= read -r p; do member "$p" >/dev/null || { note "$l: incomplete, $p is not in it"; return 1; }; done < "$s/files"
+    set --
+    for p in $(jq -r '.[].Config' "$s/manifest.json" | sort -u); do set -- "$@" "$(member "$p")"; done
+    arch=$(plain "$f" | tar -xOf - -- "$@" 2>/dev/null | jq -r '.architecture // "unknown"' 2>/dev/null | sort -u) || arch=
+    [ "$arch" = amd64 ] || { note "$l: has images for '$(echo ${arch:-unknown})', not only amd64 (docker pull --platform linux/amd64, then save again)"; return 1; }
+  fi
+  # containerd goes by index.json if there is an oci-layout file, else by manifest.json.
+  if [ -f "$s/index.json" ] && member oci-layout >/dev/null; then
+    jq -r '.manifests[] | .annotations // {} | .["io.containerd.image.name"] // .["org.opencontainers.image.ref.name"] // empty' \
+      "$s/index.json" > "$s/names" 2>/dev/null || { note "$l: its index.json is not valid"; return 1; }
+    # These it takes as they are, so a short one would never be found by the kubelet.
+    while IFS= read -r n; do
+      [ "$n" = "$(normal "$n")" ] || { note "$l: names an image '$n', which is not a full name like docker.io/library/nginx:1.27"; return 1; }
+    done < "$s/names"
+  elif [ -f "$s/manifest.json" ]; then
+    jq -r '.[].RepoTags // [] | .[]' "$s/manifest.json" > "$s/tags" 2>/dev/null || { note "$l: its manifest.json is not valid"; return 1; }
+    while IFS= read -r n; do normal "$n"; done < "$s/tags" > "$s/names"
+  else note "$l: has an index.json, but no oci-layout file"; return 1; fi
+  NAMES=$(sort -u "$s/names")
+  [ -n "$NAMES" ] || { note "$l: its images have no names; save them by name, not by id"; return 1; }
+  ! printf '%s\n' "$NAMES" | grep -Evq '^[a-z0-9][A-Za-z0-9._:/-]*:[A-Za-z0-9_][A-Za-z0-9_.-]*$' \
+    || { note "$l: has an image name that is not valid"; return 1; }
+}
+
+cmd_check() {
+  [ $# -gt 0 ] || usage
+  workdir "${TMPDIR:-/tmp}/helmsman-image.XXXXXX"
+  rc=0
+  for a in "$@"; do
+    if scan "$a" "$a"; then echo "$a: ok, $(echo "$NAMES" | tr '\n' ' ' | sed 's/ $//')"; else rc=1; fi
+  done
+  return $rc
+}
+
+# import FILE NAMES-FILE: into containerd, pinned. Its word is not enough: the names must be there.
+import() {
+  plain "$1" | timeout --foreground "$LIMIT" $CTR -n k8s.io images import --local - > "$W/out" 2>&1 \
+    || { note "containerd did not take it: $(tail -1 "$W/out")"; return 1; }
+  have=$(ctr_ images ls -q) || { note "containerd does not answer"; return 1; }
+  while IFS= read -r n; do
+    printf '%s\n' "$have" | grep -qxF "$n" || { note "containerd did not make $n from it"; return 1; }
+  done < "$2"
+  pin "$2"
+}
+pin() { # NAMES-FILE
+  while IFS= read -r n; do
+    ctr_ images label "$n" "$PIN=pinned" >/dev/null 2>&1 || note "cannot pin $n: the kubelet may remove it when /var gets full"
+  done < "$1"
+}
+
+cmd_add() {
+  [ $# -gt 0 ] || usage
+  umask 077
+  begin
+  # All of them are looked at before the first one is kept.
+  i=0; : > "$W/all"
+  for a in "$@"; do
+    i=$((i + 1))
+    if [ "$a" = - ]; then l=stdin; cat > "$W/$i.tar" || die "cannot write to $DIR: is there enough space?"
+    else
+      l=$a; [ -r "$a" ] && [ -f "$a" ] || die "cannot read $a"
+      cat "$a" > "$W/$i.tar" || die "cannot write to $DIR: is there enough space?"
+    fi
+    scan "$W/$i.tar" "$l" || die "nothing was changed"
+    printf '%s\n' "$NAMES" > "$W/$i.names"
+    twice=$(grep -xF -f "$W/$i.names" "$W/all" | head -1) || true
+    [ -z "$twice" ] || die "$twice is in two of these archives; nothing was changed"
+    cat "$W/$i.names" >> "$W/all"
+    id=$(sha256sum < "$W/$i.tar" | cut -c1-12); echo "$id" > "$W/$i.id"
+    # An older archive goes when this one has all of its images. With only some of them, which of
+    # the two is loaded last would decide what runs.
+    : > "$W/$i.old"
+    for k in $(kept); do
+      [ "$k" != "$DIR/$id.names" ] && grep -qxF -f "$W/$i.names" "$k" || continue
+      rest=$(grep -vxF -f "$W/$i.names" "$k" | head -1) || true
+      k=${k##*/}; k=${k%.names}
+      [ -z "$rest" ] || die "$l replaces a part of archive $k, which also has $rest: put that in too, or helmsman-image remove $k first. Nothing was changed"
+      echo "$k" >> "$W/$i.old"
+    done
+  done
+  total=$i i=0
+  while [ $i -lt "$total" ]; do
+    i=$((i + 1)); id=$(cat "$W/$i.id")
+    if live; then import "$W/$i.tar" "$W/$i.names" || die "$(head -1 "$W/$i.names") was not added"; fi
+    what=added
+    mv "$W/$i.tar" "$DIR/$id.tar"; sync "$DIR/$id.tar" "$W/$i.names" 2>/dev/null || true
+    while read -r k; do rm -f "$DIR/$k.names" "$DIR/$k.tar"; what=replaced; done < "$W/$i.old"
+    mv "$W/$i.names" "$DIR/$id.names"; sync "$DIR" 2>/dev/null || true
+    while IFS= read -r m; do echo "helmsman-image: $m $what"; done < "$DIR/$id.names"
+  done
+}
+
+cmd_remove() {
+  [ $# -eq 1 ] || usage
+  begin
+  want=$(normal "$1") hit=
+  for k in $(kept); do
+    if [ "$k" = "$DIR/$1.names" ] || grep -qxF -e "$want" "$k"; then hit=$k; break; fi
+  done
+  [ -n "$hit" ] || die "no image or archive $1 is kept here (see helmsman-image list)"
+  cp "$hit" "$W/names"
+  rm -f "$hit" "${hit%.names}.tar"; sync "$DIR" 2>/dev/null || true
+  while IFS= read -r n; do
+    # An empty value takes the label off.
+    ! live || ctr_ images label "$n" "$PIN=" >/dev/null 2>&1 || true
+    echo "helmsman-image: $n is not kept any longer"
+  done < "$W/names"
+}
+
+all_loaded() { # NAMES-FILE
+  while IFS= read -r n; do printf '%s\n' "$have" | grep -qxF "$n" || return 1; done < "$1"
+}
+cmd_load() {
+  [ -n "$(kept)" ] || return 0
+  live || die "there is no containerd to load into"
+  begin
+  have=$(ctr_ images ls -q) || die "containerd does not answer"
+  rc=0
+  for k in $(kept); do
+    if all_loaded "$k"; then pin "$k"; continue; fi
+    echo "helmsman-image: loading $(tr '\n' ' ' < "$k")"
+    import "${k%.names}.tar" "$k" || rc=1
+  done
+  return $rc
+}
+
+state() { # NAME
+  if [ "$have" = unknown ]; then echo Unknown
+  elif printf '%s\n' "$have" | grep -qxF "$1"; then echo Loaded
+  else echo NotLoaded; fi
+}
+cmd_list() {
+  [ -n "$(kept)" ] || { note "no images are kept here; add some with helmsman-image add FILE"; return 0; }
+  have=unknown
+  ! live || have=$(ctr_ images ls -q 2>/dev/null) || have=unknown
+  printf '%-10s %-9s %-13s %s\n' STATE SIZE ARCHIVE IMAGE
+  for k in $(kept); do
+    id=${k##*/}; id=${id%.names}
+    size=$(stat -c %s "$DIR/$id.tar" 2>/dev/null | awk '{ printf "%dM", ($1 + 1048575) / 1048576 }')
+    while IFS= read -r n; do printf '%-10s %-9s %-13s %s\n' "$(state "$n")" "${size:-?}" "$id" "$n"; done < "$k"
+  done
+}
+
+# The images of the pods of helmsman-pod, as "POD IMAGE", and the one that holds each pod together.
+wanted() {
+  sed -n 's/^ *sandbox_image *= *"\(.*\)".*/every-pod \1/p' "$R/etc/containerd/config.toml"
+  for f in "$PODS"/*.yaml "$PODS"/*.json; do
+    [ -f "$f" ] || continue
+    p=${f##*/}; p=${p%.*}
+    case $f in
+      *.json) jq -r '.spec | (.initContainers // []) + (.containers // []) | .[].image // empty' "$f" ;;
+      *) tr -d '\r' < "$f" | sed -n 's/^[[:space:]-]*image:[[:space:]]*//p' \
+           | sed -e 's/[[:space:]]#.*$//' -e 's/[[:space:]]*$//' -e "s/^[\"']\(.*\)[\"']\$/\1/" ;;
+    esac | sed -n "s/^\([^[:space:]]\{1,\}\)\$/$p \1/p"
+  done
+}
+cmd_missing() {
+  [ -n "$(ls "$PODS" 2>/dev/null)" ] || { note "this node has no pods of its own (helmsman-pod)"; return 0; }
+  names=$(for k in $(kept); do cat "$k"; done)
+  out=$(wanted | sort -u | while read -r p i; do
+    i=$(normal "$i")
+    printf '%s\n' "$names" | grep -qxF -e "$i" || echo "$p: $i"
+  done)
+  [ -n "$out" ] || { echo "helmsman-image: every image of this node's own pods is kept here"; return 0; }
+  printf '%s\n' "$out"
+  return 1
+}
+
+cmd=${1-}; [ $# -gt 0 ] && shift
+case $cmd in
+  add) cmd_add "$@" ;;
+  check) cmd_check "$@" ;;
+  remove) cmd_remove "$@" ;;
+  list|missing|load) [ $# -eq 0 ] || usage; cmd_$cmd ;;
+  *) usage ;;
+esac
