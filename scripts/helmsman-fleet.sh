@@ -9,6 +9,7 @@
 #   helmsman-fleet.sh doctor [NODES]                # what helmsman-doctor finds wrong on each node
 #   helmsman-fleet.sh set NODES KEY=VALUE...        # machine settings, as helmsman-config set
 #   helmsman-fleet.sh pod NODES FILE...             # run these pods on each node, as helmsman-pod add
+#   helmsman-fleet.sh image NODES FILE...           # keep these container images on each node, as helmsman-image add
 #   helmsman-fleet.sh bundle NODES [DIR]            # a support bundle from each node, into DIR (default: .)
 #   helmsman-fleet.sh reboot NODES [--yes]          # drain and reboot, one node at a time
 #   helmsman-fleet.sh update NODES URL|--channel [--yes]    # update the OS, one node at a time
@@ -33,7 +34,7 @@ SSH=${HELMSMAN_SSH:-ssh}        # tests put a stand-in here
 
 die() { echo "helmsman-fleet: $*" >&2; exit 1; }
 say() { echo "helmsman-fleet: $*"; }
-usage() { sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '4,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 if [ -n "${HELMSMAN_FLEET-}" ]; then FLEET=$HELMSMAN_FLEET
 elif [ -f fleet.conf ]; then FLEET=fleet.conf
@@ -208,6 +209,19 @@ cmd_pod() {
   for f in "$@"; do each 'helmsman-pod add -' "$f"; show_each || ok=1; done
   return $ok
 }
+cmd_image() {
+  [ $# -ge 2 ] || usage
+  select_nodes "$1"; shift
+  local f ok=0
+  for f in "$@"; do [ -f "$f" ] && [ -r "$f" ] || die "cannot read $f"; done
+  # Each node looks the archive over, also whether all of it arrived, before it keeps it.
+  # One that fails does not keep the others from getting theirs.
+  for f in "$@"; do
+    say "sending $f ($(($(wc -c < "$f") / 1048576)) MiB) to $(wc -l <<< "$SELECTED" | tr -d ' ') node(s), $PARALLEL at a time"
+    each 'helmsman-image add -' "$f"; show_each || ok=1
+  done
+  return $ok
+}
 
 cmd_bundle() {
   [ $# -ge 1 ] && [ $# -le 2 ] || usage
@@ -350,6 +364,6 @@ cmd_update() {
 [ $# -gt 0 ] || usage
 cmd=$1; shift
 case $cmd in
-  list|add|remove|run|status|doctor|set|pod|bundle|reboot|update) "cmd_$cmd" "$@" ;;
+  list|add|remove|run|status|doctor|set|pod|image|bundle|reboot|update) "cmd_$cmd" "$@" ;;
   *) usage ;;
 esac
