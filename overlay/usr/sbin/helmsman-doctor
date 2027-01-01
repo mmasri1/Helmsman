@@ -99,6 +99,16 @@ check_settings() {
   [ -n "$bad" ] || ok settings "machine and registry settings are valid"
 }
 
+check_kernel() { # SYSCTLS and MODULES
+  [ -n "$($CONFIG get SYSCTLS 2>/dev/null)$($CONFIG get MODULES 2>/dev/null)" ] || return 0
+  if st=$($KERNEL status 2>/dev/null); then ok kernel "has the SYSCTLS and MODULES of machine.conf"; return; fi
+  if printf '%s\n' "$st" | grep -q '^skipped'; then
+    warn kernel "the node went down with these SYSCTLS and MODULES, so they were not applied" "change them with helmsman-config, or try again with helmsman-kernel apply"
+  else
+    warn kernel "$(printf '%s\n' "$st" | grep -v '^ok' | tr -s ' ' | awk '{ printf "%s%s", sep, $0; sep = "; " }')" "helmsman-kernel apply sets them now and says what the kernel refuses"
+  fi
+}
+
 check_network() {
   addr=$(ip -o -4 addr show scope global 2>/dev/null | awk '{ print $4 " on " $2; exit }')
   if [ -z "$addr" ]; then fail network "no IPv4 address" "helmsman-logs network; with ADDRESS unset the node needs a DHCP server"; return; fi
@@ -217,7 +227,7 @@ check_boot() {
 }
 
 run_checks() {
-  for c in data space memory settings network time services containerd images kubelet cluster pods update boot; do "check_$c"; done
+  for c in data space memory settings kernel network time services containerd images kubelet cluster pods update boot; do "check_$c"; done
 }
 count() { printf '%s\n' "$RESULT" | grep -c "^$1|"; }
 
@@ -321,6 +331,7 @@ cmd_bundle() {
   put network/listening ss -ltnu
   put network/resolv.conf cat "$R/etc/resolv.conf"
   put helmsman/settings $CONFIG show
+  put helmsman/kernel $KERNEL status
   put helmsman/ssh-keys $CONFIG ssh-key list
   put helmsman/registries $REGISTRY list
   put helmsman/disk helmsman-disk status
