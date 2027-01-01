@@ -9,7 +9,7 @@
 #
 # TIME is "YYYY-MM-DD[ HH[:MM[:SS]]]" in the node's clock; --boot means since this boot.
 # -f keeps following the service's log. Services log through s6-log into
-# /var/log/helmsman/NAME (current, plus rotated @<tai64n>.s files); LOG_MAX_MB in
+# /var/log/helmsman/NAME (current, plus rotated @<tai64n>.s files, .u after a crash); LOG_MAX_MB in
 # machine.conf caps each one (helmsman-config).
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -24,7 +24,7 @@ usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # The service's files, oldest first: rotated files sort by their TAI64N names.
 files() {
-  for f in "$1"/@*.s; do [ -f "$f" ] && echo "$f"; done
+  for f in "$1"/@*.[su]; do [ -f "$f" ] && echo "$f"; done
   [ -f "$1/current" ] && echo "$1/current"
   return 0
 }
@@ -103,7 +103,7 @@ fi
 
 # Lines start with s6-log's "YYYY-MM-DD HH:MM:SS.nnnnnnnnn" timestamp, so a string
 # comparison against a (possibly shorter) TIME selects the lines at or after it.
-files "$dir" | while read -r f; do cat "$f"; done \
+files "$dir" | while read -r f; do cat "$f"; [ -z "$(tail -c 1 "$f" | tr -d '\0')" ] || echo; done \
   | awk -v s="$since" 's == "" || $0 >= s' | limit
 if [ -n "$follow" ]; then
   [ -f "$dir/current" ] || die "$dir/current does not exist"

@@ -202,7 +202,7 @@ sub from_line {       # APP, a line of s6-log: "YYYY-MM-DD HH:MM:SS.nnnnnnnnn  t
 sub files {           # oldest first: [INODE, SIZE, HANDLE]
     my ($dir) = @_;
     my @found;
-    for my $f ((sort glob "$dir/\@*.s"), "$dir/current") {
+    for my $f ((sort glob "$dir/\@*.[su]"), "$dir/current") {
         open my $fh, '<:raw', $f or next;
         my @st = stat $fh;
         push @found, [$st[1], $st[7], $fh];

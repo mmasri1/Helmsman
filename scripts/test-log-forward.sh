@@ -78,6 +78,11 @@ check "a server that hangs does not hold up a shutdown" '[ $((SECONDS - s)) -le 
 stop; echo "net 1 5" > "$H/log-forward.pos"; : > "$T/got"; start
 check "rotated away meanwhile: from the oldest that is left" 'got "- - - during1"'
 
+# The machine crashes: what was not sent yet is in a .u file after the boot (s6-log).
+stop; stop_server; log net before-crash; mv "$D/net/current" "$D/net/@4009.u"; log net after-crash; : > "$T/got"; serve; start
+check "the last lines before a crash arrive after it" 'got "- - - before-crash" 100 && got "- - - after-crash"'
+rm "$D/net/@4009.u"
+
 # Settings.
 echo > "$H/machine.conf"; check "switched off while it runs: nothing is kept" 'until_ok "[ ! -e $H/log-forward.pos ] && [ ! -e $R/run/helmsman/log-forward ]"'
 stop; stop_server; rm "$D/net/@4001.s"; echo "${TS}fresh" > "$D/net/current"; : > "$T/got"; serve udp; server "udp://127.0.0.1:$PORT"; start

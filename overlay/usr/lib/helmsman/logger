@@ -3,6 +3,7 @@
 # output in /var/log/helmsman/NAME, timestamped (ISO 8601) and rotated by s6-log:
 #   current            the file being written
 #   @<tai64n>.s        finished files, oldest first by name
+#   @<tai64n>.u        the same, for what was being written when the machine went down hard
 # LOG_MAX_MB in machine.conf (helmsman-config) caps each service's logs, default 10 MiB:
 # up to 8 rotated files of LOG_MAX_MB/8 plus current. Read them with helmsman-logs.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
