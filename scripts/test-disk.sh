@@ -106,6 +106,8 @@ mkdir -p "$H"/{ssh,update,pki} "$T"/root/var/{lib/{kubelet/pki,containerd,dpkg,c
 printf 'HOSTNAME=stick\nADDRESS=10.0.0.5/24\n' > "$H/machine.conf"
 printf 'SERVER=https://10.0.0.1:6443\nTOKEN=a.b\nCA_HASH=sha256:0\nNODE_NAME=stick\n' > "$H/join.env"; chmod 600 "$H/join.env"
 echo 'ssh-ed25519 AAAA me' > "$H/ssh/authorized_keys"
+mkdir -p "$H/pods" "$H/images"; echo pod > "$H/pods/web.yaml"; echo tar > "$H/images/0123.tar"; echo x:1 > "$H/images/0123.names"
+chmod 700 "$H/pods" "$H/images"; chmod 600 "$H/pods/web.yaml" "$H"/images/*
 for f in lib/helmsman/ssh/dropbear_ed25519_host_key lib/helmsman/update/failed lib/helmsman/pki/ca.crt lib/kubelet/pki/key.pem lib/containerd/meta.db lib/chrony/drift log/helmsman/current log/apt/history.log tmp/x; do echo secret > "$T/root/var/$f"; done
 echo status > "$T/root/var/lib/dpkg/status"
 
@@ -129,6 +131,9 @@ refused "a read-only disk is refused" "read-only" "$L" --yes
 refused "a bad setting is refused before anything is written" "HOSTNAME must be" "$D" --set HOSTNAME=Bad_Name --yes
 refused "without --yes or an answer nothing is written" "not confirmed" "$D"
 check "it shows what the disk holds" 'said "precious"'
+fallocate -l 1100M "$H/images/big.tar"
+refused "a disk without room for the images kept here is refused" "with the images kept here" "$D" --yes
+rm "$H/images/big.tar"
 HELMSMAN_BOOT_DISK=$MBR refused "installing from an image from before UEFI support is refused" "before UEFI support" "$D" --yes
 echo wrong | sh overlay/usr/sbin/helmsman-disk install "$D" >"$T/out" 2>&1
 check "a wrong answer writes nothing" 'said "not confirmed" && [ "$(uuid "$D" LABEL)" = precious ]'
@@ -153,7 +158,8 @@ check "slot A has the OS and fills its partition, slot B is empty" \
 mount "${D}p4" "$T/m/d"; N=$T/m/d/lib/helmsman
 check "/var has the settings, with --set applied" '[ "$(grep -v "^#" "$N/machine.conf" | tr "\n" " ")" = "HOSTNAME=edge-7 ADDRESS=10.0.0.5/24 GATEWAY=10.0.0.1 " ] && [ -s "$N/ssh/authorized_keys" ]'
 check "join.env is copied, private, without the old node name" 'grep -q ^TOKEN=a.b "$N/join.env" && ! grep -q NODE_NAME "$N/join.env" && [ "$(stat -c %a "$N/join.env")" = 600 ]'
-check "keys, certificates, images and logs are not" '! grep -rq secret "$T/m/d" && [ -d "$T/m/d/log/apt" ] && [ -s "$T/m/d/lib/dpkg/status" ]'
+check "the node's pods and kept images are copied, private" '[ "$(cat "$N/pods/web.yaml" "$N/images/0123.tar" "$N/images/0123.names" | tr "\n" " ")" = "pod tar x:1 " ] && [ "$(stat -c %a "$N/pods" "$N/images" "$N/pods/web.yaml" "$N/images/0123.tar" | tr "\n" " ")" = "700 700 600 600 " ]'
+check "keys, certificates, other images and logs are not" '! grep -rq secret "$T/m/d" && [ -d "$T/m/d/log/apt" ] && [ -s "$T/m/d/lib/dpkg/status" ]'
 check "this machine's own settings are as they were" 'grep -q ^HOSTNAME=stick "$H/machine.conf" && grep -q NODE_NAME "$H/join.env"'
 umount "$T/m/d"
 check "data still names the boot disk's partition, not the new one" 'disk data && [ "$(cat "$T/out")" = "${S}p4" ]'
