@@ -52,9 +52,20 @@ containers() { # DIR for temporary files
   ctr_ task ls 2>"$1/err" | awk '$3 == "RUNNING" { print $1, $2 }' > "$1/tasks"
   [ ! -s "$1/err" ] || return 1
   mkdir -p "$1/info"
-  # In parallel: a full node has a few hundred.
-  cut -d' ' -f1 "$1/tasks" | xargs -r -P 8 -I{} \
-    sh -c 'timeout 20 '"$CTR"' -n k8s.io container info "$1" > "$2/info/$1" 2>/dev/null </dev/null' - {} "$1"
+  # In parallel, as a full node has a few hundred, but no more than the CPUs can take: on a slow or
+  # busy machine each takes seconds. What fails is asked for again: a container left out here would
+  # get neither its hook nor its time. What cannot be read at all is in DIR/missing.
+  par=$(nproc 2>/dev/null) || par=2
+  [ "$par" -ge 2 ] || par=2; [ "$par" -le 8 ] || par=8
+  cut -d' ' -f1 "$1/tasks" > "$1/missing"
+  for _ in 1 2 3; do
+    xargs -r -P "$par" -I{} \
+      sh -c 'timeout 20 '"$CTR"' -n k8s.io container info "$1" > "$2/info/$1.new" 2>/dev/null </dev/null && mv "$2/info/$1.new" "$2/info/$1"' - {} "$1" < "$1/missing"
+    while read -r id pid; do
+      [ -s "$1/info/$id" ] || [ ! -d "/proc/$pid" ] || echo "$id"
+    done < "$1/tasks" > "$1/missing"
+    [ -s "$1/missing" ] || break
+  done
   while read -r id pid; do
     [ ! -s "$1/info/$id" ] || jq -c --argjson pid "$pid" '{pid: $pid, info: .}' "$1/info/$id"
   done < "$1/tasks" | jq -c -s '
@@ -129,6 +140,7 @@ stop_pods() {
   total=$(limit)
   if [ "$total" = 0 ] || [ -e "$W/now" ]; then say "not waiting for pods"; return; fi
   containers "$W" > "$W/list" || { say "containerd does not answer: the pods are not stopped first"; return; }
+  [ ! -s "$W/missing" ] || say "containerd does not say what these are, so they are not stopped first: $(tr '\n' ' ' < "$W/missing")"
   n=$(wc -l < "$W/list")
   [ "$n" -gt 0 ] || { say "no pods run"; return; }
   say "stopping $n container(s), for up to ${total}s"
@@ -199,6 +211,7 @@ cmd_down() { # MODE [--now]
 cmd_status() {
   t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
   containers "$t" > "$t/list" || die "containerd does not answer: $(head -1 "$t/err")"
+  [ ! -s "$t/missing" ] || echo "helmsman-shutdown: containerd does not say what these are: $(tr '\n' ' ' < "$t/missing")" >&2
   echo "TIMEOUT=$(limit)"
   jq -rs 'sort_by(.last, .name)[] | [.name, "\(.grace)s", .signal, (if .hook then "preStop:\(.hook | keys[0])" else "-" end), (if .last then "last" else "first" end)] | join("  ")' "$t/list"
 }

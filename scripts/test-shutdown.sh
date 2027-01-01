@@ -91,6 +91,9 @@ cat > "$T/ctr" <<S
 #!/bin/sh
 case "\$3 \$4" in
   "container info")
+    # As on a machine too busy to answer in time: each fails the first time, or one always does.
+    [ ! -e $T/busy ] || [ -e "$T/busy/\$5" ] || { echo '{"ID":' ; : > "$T/busy/\$5"; exit 1; }
+    ! grep -qx "\$5" $T/mute 2>/dev/null || exit 1
     if grep -qx "\$5" $T/own 2>/dev/null; then
       $BIN/ctr -a $SOCK "\$@" | jq '.Extensions["io.cri-containerd.sandbox.metadata"].value |= (@base64d | fromjson | .Metadata.Config.linux.security_context.namespace_options.network = 0 | tojson | @base64)'
       exit
@@ -110,6 +113,11 @@ pod net host 30 '{"httpGet":{"path":"/bye?x=1","port":"web"}}' "$(trapper net)"
 pod deaf own 3 '' "$deaf"
 pod slow own 3 '{"exec":{"command":["/bin/busybox","sleep","60"]}}' "$(trapper slow)"
 check "status: each container with its grace period and hook, the host's network last" 'down status && [ "$(tr "\n" "|" < "$T/out")" = "TIMEOUT=90|d/deaf/c  3s  SIGTERM  -  first|d/slow/c  3s  SIGTERM  preStop:exec  first|d/web/c  30s  SIGTERM  preStop:exec  first|d/net/c  30s  SIGTERM  preStop:httpGet  last|" ]'
+cp "$T/out" "$T/all"; mkdir "$T/busy"
+check "status: the same on a machine too busy to answer at once" 'down status && [ "$(ls "$T/busy" | wc -l)" = 8 ] && cmp "$T/all" "$T/out"'
+rm -r "${T:?}/busy"; cp "$T/id.deaf" "$T/mute"
+check "status: a container that cannot be read is named, not left out silently" 'down status && grep -q "does not say what these are: $(cat "$T/mute")" "$T/out" && grep -q "^d/web/c " "$T/out"'
+rm "$T/mute"
 t0=$(date +%s); down reboot; t1=$(date +%s)
 check "reboot returns at once and says what it waits for" '[ $((t1 - t0)) -le 2 ] && grep -q "reboot once the pods have stopped, in 90s at most" "$T/out" && [ "$(cat "$T/root/run/helmsman-shutdown")" = reboot ]'
 check "a second one changes nothing" 'down poweroff && grep -q "already going down (reboot)" "$T/out" && [ "$(cat "$T/root/run/helmsman-shutdown")" = reboot ]'
