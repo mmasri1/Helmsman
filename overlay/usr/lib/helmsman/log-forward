@@ -191,6 +191,7 @@ sub utc {             # seconds since the epoch, with a fraction
 
 sub from_line {       # APP, a line of s6-log: "YYYY-MM-DD HH:MM:SS.nnnnnnnnn  text"
     my ($app, $line) = @_;
+    $line =~ tr/\0//d;       # a crash can leave zero bytes at the end of a file
     return if $line eq '';
     my $time = '-';
     $time = "$1T$2Z" if $line =~ s/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d{6})\d* {1,2}//;

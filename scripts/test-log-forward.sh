@@ -79,8 +79,8 @@ stop; echo "net 1 5" > "$H/log-forward.pos"; : > "$T/got"; start
 check "rotated away meanwhile: from the oldest that is left" 'got "- - - during1"'
 
 # The machine crashes: what was not sent yet is in a .u file after the boot (s6-log).
-stop; stop_server; log net before-crash; mv "$D/net/current" "$D/net/@4009.u"; log net after-crash; : > "$T/got"; serve; start
-check "the last lines before a crash arrive after it" 'got "- - - before-crash" 100 && got "- - - after-crash"'
+stop; stop_server; log net before-crash; printf "\0\0\0" >> "$D/net/current"; mv "$D/net/current" "$D/net/@4009.u"; log net after-crash; : > "$T/got"; serve; start
+check "the last lines before a crash arrive after it" 'got "- - - before-crash" 100 && got "- - - after-crash" && [ "$(tr -dc "\0" < "$T/got" | wc -c)" = 0 ]'
 rm "$D/net/@4009.u"
 
 # Settings.

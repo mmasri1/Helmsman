@@ -103,7 +103,8 @@ fi
 
 # Lines start with s6-log's "YYYY-MM-DD HH:MM:SS.nnnnnnnnn" timestamp, so a string
 # comparison against a (possibly shorter) TIME selects the lines at or after it.
-files "$dir" | while read -r f; do cat "$f"; [ -z "$(tail -c 1 "$f" | tr -d '\0')" ] || echo; done \
+# After a crash a file may end in the middle of a line, or in zero bytes.
+files "$dir" | while read -r f; do tr -d '\0' < "$f" | awk 1; done \
   | awk -v s="$since" 's == "" || $0 >= s' | limit
 if [ -n "$follow" ]; then
   [ -f "$dir/current" ] || die "$dir/current does not exist"

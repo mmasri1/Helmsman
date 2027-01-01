@@ -42,9 +42,9 @@ check "--since a minute, T separator too" '[ "$(msgs kubelet --since 2026-11-29T
 check "--since with -n" '[ "$(msgs kubelet --since 2026-11-29 -n 1)" = "k6 " ]'
 # A crash: s6-log renames what it was writing to .u at the next start; the last line may be cut.
 mkdir "$D/crash"; printf '2026-11-30 09:00:00.000000001  c1\n' > "$D/crash/@40000000692b0000aaaaaaaa.s"
-printf '2026-11-30 10:00:00.000000001  c2\n2026-11-30 10:00:01.000000001  cut' > "$D/crash/@40000000692b1000aaaaaaaa.u"
+printf '2026-11-30 10:00:00.000000001  c2\n2026-11-30 10:00:01.000000001  cut\0\0\0' > "$D/crash/@40000000692b1000aaaaaaaa.u"
 printf '2026-11-30 11:00:00.000000001  c3\n' > "$D/crash/current"
-check "what was written before a crash is shown, and a cut line stays one of its own" '[ "$(msgs crash)" = "c1 c2 cut c3 " ] && grep -Eq "^crash +[0-9]+B +3 " <<<"$(logs)"'
+check "what was written before a crash is shown, and a cut line stays one of its own" '[ "$(msgs crash)" = "c1 c2 cut c3 " ] && grep -Eq "^crash +[0-9]+B +3 " <<<"$(logs)" && [ "$(sh "$LOGS" crash | tr -dc "\0" | wc -c)" = 0 ]'
 rm -r "${D:?}/crash"
 # 1796032800 = 2026-11-30 10:00:00 UTC
 check "--boot shows only this boot" '[ "$(HELMSMAN_BTIME=1796032800 msgs kubelet --boot)" = "k5 k6 " ]'
