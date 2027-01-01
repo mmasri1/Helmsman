@@ -49,6 +49,8 @@ check "the node went down: the next boot leaves them out" '! boot && said "the n
 check "status says so" '! k status && said "skipped  the node went down"'
 check "and so does the boot after that" '! boot && [ "$(val vm/max_map_count)" = 65530 ]'
 conf SYSCTLS=vm.max_map_count=8; check "changed settings are tried again" 'boot && [ "$(val vm/max_map_count)" = 8 ] && [ ! -e "$H/kernel.bad" ]'
+echo "echo x >> $T/asked; exec $HELMSMAN_CONFIG \"\$@\"" > "$T/config"
+check "the settings are read once: that is slow on a busy node" 'rm -f "$R/run/helmsman/kernel.done" "$H/kernel.trying"; HELMSMAN_CONFIG="sh $T/config" k boot && [ "$(wc -l < "$T/asked")" = 1 ]'
 k keep; check "kept after two minutes: the next boot applies them" '[ ! -e "$H/kernel.trying" ] && boot && [ "$(val vm/max_map_count)" = 8 ]'
 boot; check "apply by hand brings skipped ones back" '[ -e "$H/kernel.bad" ] && k apply && [ ! -e "$H/kernel.bad" ] && boot'
 boot; conf; check "no settings any more: nothing is left behind" 'boot && [ -z "$(ls "$H"/kernel.* 2>/dev/null)" ]'

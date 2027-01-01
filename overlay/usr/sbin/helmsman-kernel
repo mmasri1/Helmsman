@@ -28,9 +28,12 @@ MODPROBE=${HELMSMAN_MODPROBE:-modprobe}
 say() { echo "helmsman-kernel: $*"; }
 usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
-# helmsman-config only passes on what is valid: no key leads out of /proc/sys.
-settings() { $CONFIG get SYSCTLS 2>/dev/null | tr , '\n' | sed 's/^ *//; s/ *$//' | grep . || true; }
-modules() { $CONFIG get MODULES 2>/dev/null | tr ', ' '\n\n' | grep . || true; }
+# helmsman-config only passes on what is valid: no key leads out of /proc/sys. Asked once: on a slow
+# and busy machine, as most are while they boot, each time takes seconds, and `boot` has a minute.
+CONF=
+read_conf() { CONF=$($CONFIG show 2>/dev/null) || true; }
+settings() { printf '%s\n' "$CONF" | sed -n 's/^SYSCTLS=//p' | tr , '\n' | sed 's/^ *//; s/ *$//' | grep . || true; }
+modules() { printf '%s\n' "$CONF" | sed -n 's/^MODULES=//p' | tr ', ' '\n\n' | grep . || true; }
 path() { # KEY: a.b.c, or a/b/c where a name has a dot in it
   case $1 in */*) echo "$SYSCTL/$1" ;; *) echo "$SYSCTL/$(echo "$1" | tr . /)" ;; esac
 }
@@ -65,7 +68,7 @@ wanted() { settings; modules; }
 is_bad() { [ -f "$H/kernel.bad" ] && [ "$(cat "$H/kernel.bad")" = "$(wanted)" ]; }
 
 cmd_status() {
-  rc=0
+  rc=0; read_conf
   [ -n "$(wanted)" ] || { say "no SYSCTLS or MODULES set"; return 0; }
   if is_bad; then rc=1; echo "skipped  the node went down with these settings: change them, or try again with helmsman-kernel apply"; fi
   for m in $(modules); do
@@ -88,6 +91,7 @@ EOF
 }
 
 cmd_apply() {
+  read_conf
   [ -n "$(wanted)" ] || { say "no SYSCTLS or MODULES set"; return 0; }
   rc=0; apply || rc=1
   rm -f "$H/kernel.bad"   # the node is still there: the next boot may try them again
@@ -98,6 +102,7 @@ cmd_boot() {
   [ ! -e "$DONE" ] || return 0   # only the kubelet was restarted
   mkdir -p "${DONE%/*}"; : > "$DONE"
   [ ! -f "$H/kernel.trying" ] || mv "$H/kernel.trying" "$H/kernel.bad"
+  read_conf
   if [ -z "$(wanted)" ]; then rm -f "$H/kernel.bad"; return 0; fi
   if is_bad; then
     say "the node went down with these SYSCTLS and MODULES: not applied (helmsman-kernel status)"
