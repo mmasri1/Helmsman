@@ -131,6 +131,17 @@ check_time() {
   esac
 }
 
+check_logs() { # LOG_SERVER
+  to=$($CONFIG get LOG_SERVER 2>/dev/null)
+  [ -n "$to" ] || return 0
+  st=$(cat "$R/run/helmsman/log-forward" 2>/dev/null)
+  case $st in
+    up) ok logs "sent to $to" ;;
+    down*) warn logs "not sent to $to: ${st#down }" "is the log server running and reachable from here? They are sent later, as far as LOG_MAX_MB goes back" ;;
+    *) warn logs "not sent to $to yet" "helmsman-logs log-forward" ;;
+  esac
+}
+
 check_services() {
   down= flapping= n=0 up=$(uptime_s)
   for d in "$SERVICES"/*/; do
@@ -227,7 +238,7 @@ check_boot() {
 }
 
 run_checks() {
-  for c in data space memory settings kernel network time services containerd images kubelet cluster pods update boot; do "check_$c"; done
+  for c in data space memory settings kernel network time logs services containerd images kubelet cluster pods update boot; do "check_$c"; done
 }
 count() { printf '%s\n' "$RESULT" | grep -c "^$1|"; }
 
