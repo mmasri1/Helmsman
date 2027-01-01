@@ -113,5 +113,24 @@ expect_fail "UPDATE_WINDOW without an end refused" "HH:MM-HH:MM" set UPDATE_WIND
 expect_fail "UPDATE_WINDOW of no length refused" "HH:MM-HH:MM" set UPDATE_WINDOW=02:00-02:00
 check "update settings unset" 'cfg unset UPDATE_CHANNEL UPDATE_INTERVAL UPDATE_WINDOW && [ -z "$(get UPDATE_CHANNEL)$(get UPDATE_INTERVAL)$(get UPDATE_WINDOW)" ]'
 
+# The checks of helmsman-doctor.
+check "DOCTOR_INTERVAL is saved, and 0 turns it off" 'cfg set DOCTOR_INTERVAL=15 && [ "$(get DOCTOR_INTERVAL)" = 15 ] && cfg set DOCTOR_INTERVAL=0 && [ "$(get DOCTOR_INTERVAL)" = 0 ] && cfg unset DOCTOR_INTERVAL'
+expect_fail "DOCTOR_INTERVAL over a day refused" "from 1 to 1440" set DOCTOR_INTERVAL=1441
+
+# Kernel settings and modules (helmsman-kernel).
+check "SYSCTLS: several, spaces in a value, slashes" 'cfg set "SYSCTLS=vm.max_map_count=262144, net.ipv4.ip_local_port_range=1024 65000,net/ipv4/conf/eth0.100/rp_filter=2" && [ "$(get SYSCTLS)" = "vm.max_map_count=262144, net.ipv4.ip_local_port_range=1024 65000,net/ipv4/conf/eth0.100/rp_filter=2" ] && cfg check'
+for v in kernel/../../etc/x=1 vm.a vm.a= 'vm.a=$(id)' '=1' 'vm.a=1;b'; do expect_fail "SYSCTLS: '$v' refused" "is not key=value" set "SYSCTLS=$v"; done
+expect_fail "SYSCTLS: empty refused" "is empty" set SYSCTLS=,
+expect_fail "SYSCTLS: what Helmsman needs refused" "Helmsman needs it" set SYSCTLS=vm.a=1,net.ipv4.ip_forward=0
+expect_fail "SYSCTLS: also with slashes" "Helmsman needs it" set SYSCTLS=net/bridge/bridge-nf-call-iptables=0
+expect_fail "SYSCTLS: what the kubelet sets refused" "set by the kubelet" set SYSCTLS=kernel.panic=3
+expect_fail "SYSCTLS: one key twice refused" "there twice" set SYSCTLS=vm.a=1,vm/a=2
+check "MODULES" 'cfg set MODULES=wireguard,iscsi_tcp,nvme-tcp && [ "$(get MODULES)" = wireguard,iscsi_tcp,nvme-tcp ]'
+for v in -r a/b 'a;b'; do expect_fail "MODULES: '$v' refused" "not the name of a kernel module" set "MODULES=$v"; done
+
+# The log server (log-forward).
+for v in logs.lan 10.0.0.1:514 tcp://logs.lan udp://logs.lan:1514; do check "LOG_SERVER=$v" 'cfg set LOG_SERVER=$v && [ "$(get LOG_SERVER)" = "$v" ]'; done
+for v in ftp://h h:0 h:70000 h: 'h;x' ''; do expect_fail "LOG_SERVER='$v' refused" "of a syslog server" set "LOG_SERVER=$v"; done
+
 echo "$pass passed, $failed failed"
 [ $failed -eq 0 ] && echo PASS

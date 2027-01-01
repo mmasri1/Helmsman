@@ -37,12 +37,14 @@ CLUSTER="lib/kubelet/kubeconfig lib/kubelet/pki/kubelet-client-current.pem lib/k
   lib/containerd/meta.db lib/cni/networks/net/10.0.0.2 log/pods/web/0.log log/containers/web.log"
 SETTINGS="lib/helmsman/machine.conf lib/helmsman/ssh/authorized_keys lib/helmsman/ssh/dropbear_ed25519_host_key
   lib/helmsman/registries.conf lib/helmsman/update.conf lib/helmsman/update/failed"
+# Stays with the machine when it leaves a cluster, and goes with a factory reset.
+OURS="lib/helmsman/pods/web.yaml lib/helmsman/images/0123.tar lib/helmsman/images/0123.names"
 REST="lib/helmsman/update/channel lib/chrony/drift lib/storage/volume log/helmsman/kubelet/current .hidden/file ..odd"
 used() {
   sudo -n chattr -R -i "$V" 2>/dev/null; rm -rf "$V" "$T/rebooted" "$T/calls"; mkdir -p "$V"
   tar -C "$T/pristine" -czf "$PRISTINE" .; tar -C "$V" -xzf "$PRISTINE"
   # shellcheck disable=SC2086
-  put $CLUSTER $SETTINGS $REST
+  put $CLUSTER $SETTINGS $REST $OURS
   echo changed > "$V/lib/dpkg/status"
   echo 0 > "$T/drain.rc"; slots a a no a
 }
@@ -85,14 +87,14 @@ used
 check "a boot without a request does nothing" 'r apply && [ ! -s "$T/out" ] && there $CLUSTER $SETTINGS $REST'
 echo cluster > "$REQ"
 check "cluster: the cluster is gone" 'r apply && gone $CLUSTER'
-check "cluster: settings and everything else stay" 'there $SETTINGS $REST && [ "$(cat "$V/lib/dpkg/status")" = changed ]'
+check "cluster: settings and everything else stay" 'there $SETTINGS $REST $OURS && [ "$(cat "$V/lib/dpkg/status")" = changed ]'
 check "cluster: the request is gone, and the log says so" '[ ! -e "$REQ" ] && grep -q "Z cluster reset: done$" "$V/log/helmsman-reset.log"'
 used; echo factory > "$REQ"
-check "factory: everything is gone" 'r apply && gone $CLUSTER $SETTINGS $REST lib/helmsman/reset'
+check "factory: everything is gone" 'r apply && gone $CLUSTER $SETTINGS $REST $OURS lib/helmsman/reset'
 check "factory: /var is as built" 'rm "$V/log/helmsman-reset.log" && rmdir "$H" && diff -r --no-dereference "$T/pristine" "$V" && [ "$(stat -c %a "$V/tmp")" = 1777 ] && [ "$(readlink "$V/run")" = /run ]'
 used; echo "factory keep-settings" > "$REQ"; put "lib/helmsman/machine.conf ssh"
 check "factory --keep-settings: the settings stay" 'r apply && there $SETTINGS'
-check "factory --keep-settings: the rest is gone" 'gone $CLUSTER $REST lib/helmsman/reset && [ "$(cat "$V/lib/dpkg/status")" = as-built ]'
+check "factory --keep-settings: the rest is gone" 'gone $CLUSTER $REST $OURS lib/helmsman/reset && [ "$(cat "$V/lib/dpkg/status")" = as-built ]'
 check "a file named like two kept ones is not kept" 'gone "lib/helmsman/machine.conf ssh"'
 
 # Trouble.
