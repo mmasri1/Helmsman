@@ -22,6 +22,7 @@
 #   NODE_LABELS=zone=a,disk=ssd           kubelet --node-labels
 #   NODE_TAINTS=dedicated=db:NoSchedule   kubelet --register-with-taints
 #   LOG_MAX_MB=10                         size cap of each service's logs in /var/log/helmsman
+#   LOG_SERVER=logs.lan:514               syslog server that gets the logs too (log-forward); tcp, or udp://HOST
 #   SSH_PORT=22                           port of the SSH server (it only runs once a key is added)
 #   WATCHDOG_TIMEOUT=60                   seconds a hung node waits before the watchdog resets it; 0 = off
 #   UPDATE_CHANNEL=https://updates.example/stable/latest   channel manifest that helmsman-update follows
@@ -41,7 +42,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # HELMSMAN_ROOT prefixes every path (tests run this on the build host).
 R=${HELMSMAN_ROOT-}
 CONF=${HELMSMAN_MACHINE_CONF:-$R/var/lib/helmsman/machine.conf}
-KEYS="HOSTNAME INTERFACE ADDRESS GATEWAY DNS NTP NODE_LABELS NODE_TAINTS LOG_MAX_MB SSH_PORT WATCHDOG_TIMEOUT UPDATE_CHANNEL UPDATE_INTERVAL UPDATE_WINDOW DRAIN_TIMEOUT SHUTDOWN_TIMEOUT DOCTOR_INTERVAL SYSCTLS MODULES GROW_DATA"
+KEYS="HOSTNAME INTERFACE ADDRESS GATEWAY DNS NTP NODE_LABELS NODE_TAINTS LOG_MAX_MB LOG_SERVER SSH_PORT WATCHDOG_TIMEOUT UPDATE_CHANNEL UPDATE_INTERVAL UPDATE_WINDOW DRAIN_TIMEOUT SHUTDOWN_TIMEOUT DOCTOR_INTERVAL SYSCTLS MODULES GROW_DATA"
 SSH_KEYS=${HELMSMAN_SSH_KEYS:-$R/var/lib/helmsman/ssh/authorized_keys}
 
 die() { echo "helmsman-config: $*" >&2; exit 1; }
@@ -95,6 +96,10 @@ valid() {
       done ;;
     LOG_MAX_MB)
       { echo "$v" | grep -Eq '^[1-9][0-9]{0,3}$' && [ "$v" -le 1024 ]; } || { echo "must be a number of MiB from 1 to 1024"; return 1; } ;;
+    LOG_SERVER)
+      a=${v#tcp://}; a=${a#udp://}; h=${a%%:*}
+      { is_host "$h" && { [ "$a" = "$h" ] || { echo "${a#*:}" | grep -Eq '^[1-9][0-9]{0,4}$' && [ "${a#*:}" -le 65535 ]; }; }; } \
+        || { echo "must be [tcp://|udp://]host[:port] of a syslog server, like logs.lan:514"; return 1; } ;;
     SSH_PORT)
       { echo "$v" | grep -Eq '^[1-9][0-9]{0,4}$' && [ "$v" -le 65535 ]; } || { echo "must be a port from 1 to 65535"; return 1; } ;;
     WATCHDOG_TIMEOUT)
