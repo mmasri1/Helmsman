@@ -34,6 +34,7 @@ check "not joined: status says so" '[ "$(val JOINED)" = no ]'
 check "not joined: drain has nothing to do" 'd drain && said "not joined to a cluster; nothing to drain"'
 check "not joined: cordon fails" '! d cordon && said "not joined"'
 check "not joined: offline has nothing to report" 'd offline && [ ! -s "$T/out" ]'
+check "not joined: a condition has nowhere to go" 'd condition HelmsmanHealthy True Fine "" && [ ! -s "$T/out" ]'
 check "not joined: reboot reboots" 'd reboot && [ -e "$T/rebooted" ]'; rm -f "$T/rebooted"
 
 # Two nodes; this machine is node-1, with the kubeconfig a kubelet writes after its TLS bootstrap.
@@ -168,6 +169,14 @@ cond() { k get "$1" "$2" -o jsonpath="{.status.conditions[?(@.type==\"$3\")].$4}
 check "offline: the node is not ready, and says why" 'd offline && [ "$(cond node node-1 Ready status),$(cond node node-1 Ready reason)" = "False,NodeShutdown" ]'
 check "offline: its other conditions and its status stay" '[ "$(k get node node-1 -o jsonpath={.status.nodeInfo.bootID},{.status.capacity.cpu})" = boot-2,4 ]'
 check "offline: Services drop its pods" 'until_ok "[ \"\$(cond pod here Ready status)\" = False ]"'
+# A condition of our own (helmsman-doctor).
+check "condition: set" 'd condition HelmsmanHealthy True AllChecksPassed "nothing wrong" && [ "$(cond node node-1 HelmsmanHealthy status),$(cond node node-1 HelmsmanHealthy reason),$(cond node node-1 HelmsmanHealthy message)" = "True,AllChecksPassed,nothing wrong" ]'
+t1=$(cond node node-1 HelmsmanHealthy lastTransitionTime); sleep 1.1
+check "condition: the same status again keeps the time it changed" 'd condition HelmsmanHealthy True Warnings "say \"hi\"" && [ -n "$t1" ] && [ "$(cond node node-1 HelmsmanHealthy lastTransitionTime)" = "$t1" ] && [ "$(cond node node-1 HelmsmanHealthy message)" = "say \"hi\"" ]'
+check "condition: another status does not" 'd condition HelmsmanHealthy False ChecksFailed x && [ "$(cond node node-1 HelmsmanHealthy lastTransitionTime)" != "$t1" ]'
+check "condition: the kubelet's own stay as they are, and are refused" '[ "$(cond node node-1 Ready reason)" = NodeShutdown ] && ! d condition Ready True X y && said "is the kubelet.s"'
+check "condition: odd arguments refused" '! d condition "a b" True X y && ! d condition Mine Maybe X y && ! d condition Mine True "x y" z && said "not a reason"'
+check "pods: this node's only" 'd pods && jq -e "[.items[].spec.nodeName] | unique == [\"node-1\"]" "$T/out" >/dev/null'
 k delete pod here --force --grace-period=0 >/dev/null; node_status node-1 boot-2 True
 
 # Settings.
@@ -188,7 +197,8 @@ check "an API server with another CA is refused" '! d drain --timeout 2 && said 
 cp "$T/cp/ca.crt" "$R/helmsman/pki/ca.crt"
 scripts/test-control-plane.sh stop "$T/cp"
 check "an API server that does not answer: drain fails" '! d drain --until-boot --timeout 2 && said "cannot read node node-1"'
-check "and offline fails, without waiting long" '! timeout 15 sh "$DRAIN" offline > "$T/out" 2>&1 && said "cannot report node node-1"'
+s=$SECONDS
+check "and offline fails, without waiting long" '! d offline && said "cannot report node node-1" && [ $((SECONDS - s)) -lt 15 ]'
 check "and reboot --force still reboots" 'd reboot --force && [ -e "$T/rebooted" ]'
 
 echo "$pass passed, $failed failed"
