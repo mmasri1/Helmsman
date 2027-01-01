@@ -1,0 +1,88 @@
+#!/bin/sh
+# helmsman-kernel: the kernel settings and modules that this machine's pods need.
+#
+#   helmsman-kernel status   # what machine.conf asks for, and whether the running kernel has it
+#   helmsman-kernel apply    # load the modules and set the settings now, without a reboot
+#
+# They are SYSCTLS and MODULES in machine.conf (helmsman-config set), as the OS itself is read-only.
+# One that the kernel refuses is reported, and the others are still applied. What is taken out of
+# machine.conf keeps its value until the next reboot.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# HELMSMAN_ROOT prefixes every path (tests run this on the build host).
+R=${HELMSMAN_ROOT-}
+SYSCTL=$R/proc/sys
+CONFIG=${HELMSMAN_CONFIG:-helmsman-config}
+MODPROBE=${HELMSMAN_MODPROBE:-modprobe}
+
+say() { echo "helmsman-kernel: $*"; }
+usage() { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+# helmsman-config only passes on what is valid: no key leads out of /proc/sys.
+settings() { $CONFIG get SYSCTLS 2>/dev/null | tr , '\n' | sed 's/^ *//; s/ *$//' | grep . || true; }
+modules() { $CONFIG get MODULES 2>/dev/null | tr ', ' '\n\n' | grep . || true; }
+path() { # KEY: a.b.c, or a/b/c where a name has a dot in it
+  case $1 in */*) echo "$SYSCTL/$1" ;; *) echo "$SYSCTL/$(echo "$1" | tr . /)" ;; esac
+}
+plain() { tr -s ' \t\n' ' ' | sed 's/^ //; s/ $//'; }   # the kernel puts tabs between numbers
+loaded() { # MODULE, also when it is built in
+  m_=$(echo "$1" | tr - _)
+  [ -d "$R/sys/module/$m_" ] || grep -q "^$m_ " "$R/proc/modules" 2>/dev/null \
+    || tr - _ 2>/dev/null < "$R/lib/modules/$(uname -r)/modules.builtin" | grep -q "/$m_\.ko"
+}
+
+# Modules first: some bring settings of their own, like nf_conntrack.
+apply() {
+  bad=0
+  for m in $(modules); do
+    if e=$($MODPROBE "$m" 2>&1); then say "module $m is loaded"
+    else bad=1; say "cannot load module $m: $(echo "$e" | head -n 1)"; fi
+  done
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    k=${s%%=*} v=${s#*=}
+    p=$(path "$k")
+    if [ ! -f "$p" ]; then bad=1; say "this kernel has no $k (does it need a module?)"
+    elif (printf '%s\n' "$v" > "$p") 2>/dev/null; then say "$k = $v"
+    else bad=1; say "the kernel refused $k = $v"; fi
+  done <<EOF
+$(settings)
+EOF
+  return $bad
+}
+
+cmd_status() {
+  rc=0
+  all=$(settings; modules)
+  [ -n "$all" ] || { say "no SYSCTLS or MODULES set"; return 0; }
+  for m in $(modules); do
+    if loaded "$m"; then echo "ok       module $m"; else rc=1; echo "missing  module $m"; fi
+  done
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    k=${s%%=*} v=$(echo "${s#*=}" | plain)
+    p=$(path "$k")
+    if [ ! -f "$p" ]; then rc=1; echo "missing  $k = $v"
+    elif ! now=$(cat "$p" 2>/dev/null); then echo "ok       $k = $v (cannot be read back)"
+    else
+      now=$(echo "$now" | plain)
+      if [ "$now" = "$v" ]; then echo "ok       $k = $v"; else rc=1; echo "differs  $k = $v, but it is $now"; fi
+    fi
+  done <<EOF
+$(settings)
+EOF
+  return $rc
+}
+
+cmd_apply() {
+  [ -n "$(settings; modules)" ] || { say "no SYSCTLS or MODULES set"; return 0; }
+  apply
+}
+
+[ $# -eq 1 ] || usage
+case $1 in
+  status) cmd_status ;;
+  apply) cmd_apply ;;
+  *) usage ;;
+esac
