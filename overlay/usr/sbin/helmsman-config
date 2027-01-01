@@ -30,6 +30,8 @@
 #   DRAIN_TIMEOUT=300                     seconds pods get to move away before an update reboots; 0 = do not drain
 #   SHUTDOWN_TIMEOUT=90                   seconds pods get to stop at a reboot or poweroff (helmsman-shutdown); 0 = none
 #   DOCTOR_INTERVAL=5                     minutes between the node's checks of itself (helmsman-doctor); 0 = none
+#   SYSCTLS=vm.max_map_count=262144,fs.inotify.max_user_instances=1024   kernel settings (helmsman-kernel)
+#   MODULES=wireguard,nbd                 kernel modules to load at boot (helmsman-kernel)
 #   GROW_DATA=no                          leave free disk space alone at boot (default: /var takes it)
 #
 # SSH keys are /var/lib/helmsman/ssh/authorized_keys: plain public keys (no options), root logins only.
@@ -39,7 +41,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # HELMSMAN_ROOT prefixes every path (tests run this on the build host).
 R=${HELMSMAN_ROOT-}
 CONF=${HELMSMAN_MACHINE_CONF:-$R/var/lib/helmsman/machine.conf}
-KEYS="HOSTNAME INTERFACE ADDRESS GATEWAY DNS NTP NODE_LABELS NODE_TAINTS LOG_MAX_MB SSH_PORT WATCHDOG_TIMEOUT UPDATE_CHANNEL UPDATE_INTERVAL UPDATE_WINDOW DRAIN_TIMEOUT SHUTDOWN_TIMEOUT DOCTOR_INTERVAL GROW_DATA"
+KEYS="HOSTNAME INTERFACE ADDRESS GATEWAY DNS NTP NODE_LABELS NODE_TAINTS LOG_MAX_MB SSH_PORT WATCHDOG_TIMEOUT UPDATE_CHANNEL UPDATE_INTERVAL UPDATE_WINDOW DRAIN_TIMEOUT SHUTDOWN_TIMEOUT DOCTOR_INTERVAL SYSCTLS MODULES GROW_DATA"
 SSH_KEYS=${HELMSMAN_SSH_KEYS:-$R/var/lib/helmsman/ssh/authorized_keys}
 
 die() { echo "helmsman-config: $*" >&2; exit 1; }
@@ -54,6 +56,9 @@ is_host() { # DNS name (RFC 1123, lower case) or IPv4
   [ ${#1} -le 253 ] && echo "$1" | grep -Eq '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$'
 }
 list() { echo "$1" | tr ', ' '\n\n' | grep -v '^$' || true; }   # "a,b c" -> one per line
+sysctls() { echo "$1" | tr , '\n' | sed 's/^ *//; s/ *$//' | grep -v '^$' || true; }   # "a=1,b=2 3" -> one per line
+# a.b.c, or a/b/c for a name with a dot in it, like net/ipv4/conf/eth0.100/rp_filter
+SYSCTL_KEY='^[a-z]+((\.[A-Za-z0-9_][A-Za-z0-9_-]*)+|(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+)$'
 K8S_NAME='[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?'
 K8S_KEY="([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/)?$K8S_NAME"
 
@@ -114,6 +119,32 @@ valid() {
     DOCTOR_INTERVAL)
       { [ "$v" = 0 ] || { echo "$v" | grep -Eq '^[1-9][0-9]{0,3}$' && [ "$v" -le 1440 ]; }; } \
         || { echo "must be 0 (no checks) or a number of minutes from 1 to 1440 (a day)"; return 1; } ;;
+    SYSCTLS)
+      # Commas only: a value may be several numbers with spaces between them.
+      [ -n "$(sysctls "$v")" ] || { echo "is empty"; return 1; }
+      seen=' '
+      while IFS= read -r s; do
+        k=${s%%=*}
+        { [ "$k" != "$s" ] && echo "$k" | grep -Eq "$SYSCTL_KEY" && echo "${s#*=}" | grep -Eq '^[A-Za-z0-9_.:/%+-]+( +[A-Za-z0-9_.:/%+-]+)*$'; } \
+          || { echo "'$s' is not key=value, like vm.max_map_count=262144"; return 1; }
+        k=$(echo "$k" | tr / .)
+        case $k in
+          net.ipv4.ip_forward|net.ipv4.conf.all.forwarding|net.bridge.*|kernel.ctrl-alt-del|kernel.modules_disabled|kernel.modprobe)
+            echo "'$k' is not yours to set: Helmsman needs it as it is"; return 1 ;;
+          vm.overcommit_memory|vm.panic_on_oom|kernel.panic|kernel.panic_on_oops|kernel.keys.root_maxkeys|kernel.keys.root_maxbytes)
+            echo "'$k' is set by the kubelet, which would change it back"; return 1 ;;
+        esac
+        case $seen in *" $k "*) echo "'$k' is there twice"; return 1 ;; esac
+        seen="$seen$k "
+      done <<EOF
+$(sysctls "$v")
+EOF
+      ;;
+    MODULES)
+      [ -n "$(list "$v")" ] || { echo "is empty"; return 1; }
+      for m in $(list "$v"); do
+        echo "$m" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_-]{0,62}$' || { echo "'$m' is not the name of a kernel module"; return 1; }
+      done ;;
     GROW_DATA)
       case $v in yes|no) ;; *) echo "must be yes or no"; return 1 ;; esac ;;
     *) echo "unknown setting"; return 1 ;;
