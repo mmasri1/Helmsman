@@ -25,6 +25,7 @@ R=${HELMSMAN_ROOT-}
 DIR=$R/var/lib/helmsman/pods
 KUBELET=$R/var/lib/kubelet
 DRAIN=${HELMSMAN_DRAIN:-helmsman-drain}
+CONFIG=${HELMSMAN_CONFIG:-helmsman-config}
 
 die() { echo "helmsman-pod: $*" >&2; exit 1; }
 note() { echo "helmsman-pod: $*" >&2; }
@@ -156,6 +157,12 @@ cmd_list() {
   done
 }
 
+node_name() { # as the kubelet's run script gives it
+  n=$(sed -n 's/^NODE_NAME=//p' "$R/var/lib/helmsman/join.env" 2>/dev/null | tr -d "\"'\r")
+  n=${n:-$($CONFIG get HOSTNAME 2>/dev/null)} || true
+  echo "${n:-helmsman}"
+}
+
 cmd_logs() {
   name= container= lines=100 follow=
   while [ $# -gt 0 ]; do
@@ -172,12 +179,17 @@ cmd_logs() {
   [ -n "$name" ] || usage
   echo "$lines" | grep -Eq '^(\+1|[0-9]+)$' || die "-n needs a number of lines, got '$lines'"
   file_of "$name" >/dev/null || die "no pod $name (see helmsman-pod list)"
-  st=$(states) || exit 1
-  # shellcheck disable=SC2046
-  set -- $(printf '%s\n' "$st" | awk -v n="$name" '$1 == n { print $2, $3; exit }')
-  [ $# = 2 ] || die "$name has not started; helmsman-logs kubelet shows why"
+  if st=$(states); then
+    # shellcheck disable=SC2046
+    set -- $(printf '%s\n' "$st" | awk -v n="$name" '$1 == n { print $2, $3; exit }')
+    [ $# = 2 ] || die "$name has not started; helmsman-logs kubelet shows why"
+  else
+    # No answer, perhaps as the cluster is down: the logs are on this disk all the same.
+    set -- "*" "$name-$(node_name)"
+  fi
   # NAMESPACE_FULLNAME_UID; the newest, if the manifest was changed. The uid is not the mirror pod's.
-  dir=$(ls -dt "$R/var/log/pods/$1_$2"_*/ 2>/dev/null | head -1)
+  # shellcheck disable=SC2086
+  dir=$(ls -dt "$R/var/log/pods/"$1"_$2"_*/ 2>/dev/null | head -1)
   [ -n "$dir" ] || die "$name has no logs yet; helmsman-pod list shows its state"
   if [ -z "$container" ]; then
     container=$(ls "$dir")
