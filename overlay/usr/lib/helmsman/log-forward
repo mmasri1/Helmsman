@@ -1,0 +1,330 @@
+#!/usr/bin/perl
+# log-forward: send the logs of this node to a syslog server, so that they are still there when the
+# node is not. Run by the log-forward s6 service; LOG_SERVER in machine.conf (helmsman-config) says
+# where to, and is looked at again whenever that file changes.
+#
+# It follows the files that the services' loggers write in /var/log/helmsman, and the kernel's log.
+# It is not between a service and its logger, so a slow or dead server holds up nothing. What could
+# not be sent is sent later, as far as the files still go back (LOG_MAX_MB).
+#
+# Each line becomes one RFC 5424 message: the time it was logged, the node's host name, and the
+# service as the application. Over TCP messages end with a newline. Nothing is encrypted.
+#
+# How far it got is kept in /var/lib/helmsman/log-forward.pos ("NAME INODE OFFSET" lines; for the
+# kernel, its boot id and the next sequence number). Over TCP that only moves on once the other side
+# has confirmed the data, so a broken connection or a power cut repeats lines rather than losing them.
+# UDP has no such thing: lines sent while the server is away are lost.
+use strict;
+use warnings;
+use Errno qw(EAGAIN EINTR EPIPE);
+use Fcntl;
+use IO::Socket::INET;
+use Socket qw(IPPROTO_TCP SOL_SOCKET SO_KEEPALIVE);
+
+# HELMSMAN_ROOT prefixes every path (tests run this on the build host).
+my $R      = $ENV{HELMSMAN_ROOT} // '';
+my $CONFIG = $ENV{HELMSMAN_CONFIG} // 'helmsman-config';
+my $LOGDIR = "$R/var/log/helmsman";
+my $CONF   = "$R/var/lib/helmsman/machine.conf";
+my $POS    = "$R/var/lib/helmsman/log-forward.pos";
+my $STATUS = "$R/run/helmsman/log-forward";     # "up" or "down REASON", for helmsman-doctor
+use constant { CHUNK => 65536, TCP_USER_TIMEOUT => 18, SIOCOUTQ => 0x5411 };
+
+$| = 1;
+$SIG{PIPE} = 'IGNORE';
+my $term = 0;
+$SIG{TERM} = $SIG{INT} = sub { $term ||= time };
+
+my ($server, $proto, $sock, $host);
+my ($next_try, $wait) = (0, 5);     # when to connect again, and how long to wait after that
+my (%pos, %acked);    # NAME => [inode or boot id, offset or sequence number]
+my $status = '';
+my $saved  = '';
+
+sub say_ { print "log-forward: @_\n" }
+
+sub first_line {
+    my ($file) = @_;
+    open my $fh, '<', $file or return '';
+    my $l = <$fh> // '';
+    chomp $l;
+    return $l;
+}
+
+sub write_file {      # all of it or nothing
+    my ($file, $text) = @_;
+    open my $fh, '>', "$file.new" or return;
+    print {$fh} $text;
+    close $fh or return;
+    rename "$file.new", $file;
+}
+
+sub set_status {      # logs only what changed: its own log is forwarded too
+    my ($new) = @_;
+    return if $new eq $status;
+    say_($new eq 'up' ? "sending to $server" : "$server: " . substr($new, 5) . '; trying again until it works')
+        if substr($new, 0, 4) ne substr($status, 0, 4);
+    $status = $new;
+    write_file($STATUS, "$new\n");
+}
+
+# --- positions
+
+sub copy_of { my ($h) = @_; return map { $_ => [@{ $h->{$_} }] } keys %$h }
+
+sub load_positions {
+    open my $fh, '<', $POS or return;
+    while (<$fh>) { $acked{$1} = [$2, $3] if /^(\S+) (\S+) (\d+)$/ }
+    %pos = copy_of(\%acked);
+}
+
+sub save_positions {
+    my $text = join '', map { "$_ @{ $acked{$_} }\n" } sort keys %acked;
+    return if $text eq $saved;
+    $saved = $text if write_file($POS, $text);
+}
+
+# --- the connection
+
+sub disconnect {
+    my ($why) = @_;
+    close $sock if $sock;
+    undef $sock;
+    %pos = copy_of(\%acked);      # what was not confirmed goes again
+    $next_try = time + $wait;
+    $wait = $wait < 30 ? $wait * 2 : 60;
+    set_status("down $why");
+}
+
+sub dial {
+    my ($p, $h, $port) = $server =~ m{^(?:(tcp|udp)://)?([^:/]+)(?::(\d+))?$} or return disconnect('not an address');
+    $proto = $p // 'tcp';
+    $sock = IO::Socket::INET->new(PeerAddr => $h, PeerPort => $port // 514, Proto => $proto, Timeout => 10)
+        or return disconnect(($@ || $!) =~ s/^IO::Socket::INET: //r =~ s/\s+/ /gr);
+    if ($proto eq 'tcp') {
+        setsockopt $sock, SOL_SOCKET, SO_KEEPALIVE, 1;
+        setsockopt $sock, IPPROTO_TCP, TCP_USER_TIMEOUT, 60000;    # a server that just vanished
+    }
+    $sock->blocking(0);
+    set_status('up');
+}
+
+# Did the other side hang up (or, with UDP, is nobody there)? What it says is of no interest.
+sub still_there {
+    while (1) {
+        my $n = sysread $sock, my $buf, 4096;
+        next if $n;
+        return 1 if !defined $n && ($! == EAGAIN || $! == EINTR);
+        return 1 if defined $n && $proto eq 'udp';
+        disconnect(defined $n ? 'closed the connection' : "$!");
+        return 0;
+    }
+}
+
+sub overdue { return $term && time - $term > 3 }
+
+sub send_all {        # TEXT: false when the connection is gone
+    my ($text) = @_;
+    my $since = time;
+    while (length $text) {
+        my $n = syswrite $sock, $text;
+        if ($n) { substr($text, 0, $n) = ''; $since = time; next }
+        if (!defined $n && $! != EAGAIN && $! != EINTR) { disconnect("$!"); return 0 }
+        if (overdue() || time - $since > 60) { disconnect('takes no more data'); return 0 }
+        my $w = '';
+        vec($w, fileno $sock, 1) = 1;
+        select undef, $w, undef, 1;
+    }
+    return 1;
+}
+
+sub confirm {         # wait a little until all that was sent has arrived
+    for (1 .. 50) {
+        my $left = pack 'i', 0;
+        if ($proto eq 'udp' || (ioctl($sock, SIOCOUTQ, $left) && unpack('i', $left) == 0)) {
+            %acked = copy_of(\%pos);
+            $wait = 5;
+            return;
+        }
+        return if overdue();
+        select undef, undef, undef, 0.1;
+    }
+}
+
+# --- messages
+
+sub send_messages {   # [PRI, TIME, APP, TEXT]...
+    my $all = '';
+    for (@_) {
+        my ($pri, $time, $app, $text) = @$_;
+        $text =~ tr/\x00-\x08\x0a-\x1f\x7f//d;
+        my $m = "<$pri>1 $time $host " . substr($app, 0, 48) . " - - - $text";
+        if ($proto eq 'udp') { return 0 unless send_datagram(substr $m, 0, 1400) }
+        else                 { $all .= substr($m, 0, 8192) . "\n" }
+    }
+    return send_all($all);
+}
+
+sub send_datagram {
+    my ($m) = @_;
+    for (1 .. 20) {
+        return 1 if defined syswrite $sock, $m;
+        if ($! != EAGAIN && $! != EINTR) { disconnect("$!"); return 0 }
+        select undef, undef, undef, 0.05;
+    }
+    return 1;
+}
+
+sub severity {        # as the kubelet (klog) and containerd (logrus) write it; 6 = info
+    my ($text) = @_;
+    return { E => 3, W => 4, F => 2 }->{$1} if $text =~ /^([EWF])\d{4} /;
+    return { error => 3, warning => 4, fatal => 2, panic => 2 }->{$1}
+        if $text =~ /(?:^|\s)level=(error|warning|fatal|panic)\b/;
+    return 6;
+}
+
+sub utc {             # seconds since the epoch, with a fraction
+    my ($t) = @_;
+    my @t = gmtime int $t;
+    return sprintf '%04d-%02d-%02dT%02d:%02d:%02d.%06dZ', $t[5] + 1900, $t[4] + 1, @t[3, 2, 1, 0], ($t - int $t) * 1e6;
+}
+
+sub from_line {       # APP, a line of s6-log: "YYYY-MM-DD HH:MM:SS.nnnnnnnnn  text"
+    my ($app, $line) = @_;
+    return if $line eq '';
+    my $time = '-';
+    $time = "$1T$2Z" if $line =~ s/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d{6})\d* {1,2}//;
+    return [3 * 8 + severity($line), $time, $app, $line];
+}
+
+# --- the services' logs
+
+sub files {           # oldest first: [INODE, SIZE, HANDLE]
+    my ($dir) = @_;
+    my @found;
+    for my $f ((sort glob "$dir/\@*.s"), "$dir/current") {
+        open my $fh, '<:raw', $f or next;
+        my @st = stat $fh;
+        push @found, [$st[1], $st[7], $fh];
+    }
+    return @found;
+}
+
+# The next lines of one service. True when there may be more.
+sub forward_service {
+    my ($name) = @_;
+    my ($i, @f);
+    for (1, 2) {      # again if the file was rotated while we looked
+        @f = files("$LOGDIR/$name") or return 0;
+        last unless $pos{$name};
+        ($i) = grep { $f[$_][0] == $pos{$name}[0] } 0 .. $#f;
+        last if defined $i;
+    }
+    if (!defined $i) {
+        # New: from the start of the file being written. Or we were away for longer than the files go back.
+        $i = $pos{$name} ? 0 : $#f;
+        $pos{$name} = [$f[$i][0], 0];
+    }
+    my $off = $pos{$name}[1];
+    $off = 0 if $off > $f[$i][1];      # another file that got the same inode
+    if ($off == $f[$i][1] && $i < $#f) { $i++; $off = 0 }
+    my $fh = $f[$i][2];
+    sysseek $fh, $off, 0;
+    my $n = sysread $fh, my $buf, CHUNK;
+    return 0 unless defined $n;
+    my $end = rindex($buf, "\n") + 1;
+    # Half a line: wait for the rest, unless there is none to come.
+    $end = $n if !$end && ($n == CHUNK || $i < $#f);
+    $pos{$name} = [$f[$i][0], $off + $end];
+    return $i < $#f if !$end;
+    send_messages(map { from_line($name, $_) } split /\n/, substr $buf, 0, $end) or return 0;
+    return $off + $end < $f[$i][1] || $i < $#f;
+}
+
+# --- the kernel's log: "PRI,SEQUENCE,MICROSECONDS,FLAGS;text", and lines of details after it
+
+my ($kmsg, $boot_id);
+
+sub forward_kernel {
+    if (!$kmsg) {
+        sysopen $kmsg, "$R/dev/kmsg", O_RDONLY | O_NONBLOCK or do { undef $kmsg; return 0 };
+        $boot_id = first_line("$R/proc/sys/kernel/random/boot_id") || '-';
+    }
+    my $next = $pos{kernel} && $pos{kernel}[0] eq $boot_id ? $pos{kernel}[1] : 0;
+    my ($up) = split ' ', first_line("$R/proc/uptime") || 0;
+    my $booted = time - $up;
+    my ($more, @m) = (0);
+    while (1) {
+        if (@m >= 500) { $more = 1; last }
+        my $n = sysread $kmsg, my $rec, 8192;
+        if (!defined $n) {
+            next if $! == EINTR || $! == EPIPE;    # EPIPE: the oldest ones were overwritten
+            last;
+        }
+        last if !$n;
+        my ($pri, $seq, $us, $text) = $rec =~ /^(\d+),(\d+),(\d+),[^;]*;([^\n]*)/ or next;
+        next if $seq < $next;
+        $next = $seq + 1;
+        push @m, [$pri, utc($booted + $us / 1e6), 'kernel', $text];
+    }
+    return 0 unless @m;
+    $pos{kernel} = [$boot_id, $next];
+    send_messages(@m) or return 0;
+    return $more;
+}
+
+# --- one round over everything; true when there is more to send right away
+
+sub forward {
+    my $more = 0;
+    opendir my $d, $LOGDIR or return 0;
+    for my $name (sort grep { /^[A-Za-z0-9]\S*$/ && $_ ne 'kernel' } readdir $d) {
+        $more = 1 if forward_service($name);
+        return 0 unless $sock;
+    }
+    $more = 1 if forward_kernel();
+    # After a lost connection, the kernel's log is read from the start again: see disconnect.
+    return 0 unless $sock;
+    confirm();
+    return $more;
+}
+
+sub configure {
+    my $new = `$CONFIG get LOG_SERVER 2>/dev/null`;
+    chomp $new;
+    return if defined $server && $new eq $server;
+    close $sock if $sock;
+    undef $sock;
+    $server = $new;
+    $status = '';
+    if ($server eq '') {
+        # Not a backlog of weeks, once it is switched on again.
+        unlink $POS, $STATUS;
+        %pos = %acked = ();
+        say_('no LOG_SERVER in machine.conf, the logs stay on this node');
+    }
+}
+
+mkdir "$R/run/helmsman";
+load_positions();
+my ($conf_seen, $next_save) = ('', 0);
+while (1) {
+    my $conf_now = join ' ', (stat $CONF)[1, 7, 9];
+    if ($conf_now ne $conf_seen || !defined $server) { $conf_seen = $conf_now; configure(); ($next_try, $wait) = (0, 5) }
+    my $more = 0;
+    if ($server ne '') {
+        if (!$sock && !$term && time >= $next_try) {
+            $host = first_line("$R/run/helmsman/hostname") || '-';
+            # Opened again for each connection: it starts over, and what was confirmed is skipped.
+            close $kmsg if $kmsg;
+            undef $kmsg;
+            dial();
+        }
+        $more = forward() if $sock && still_there();
+        if (time >= $next_save) { save_positions(); $next_save = time + 30 }
+    }
+    # Going down: one more round for the last words of the other services, and not for long.
+    last if $term && (!$sock || overdue() || (!$more && time - $term >= 1));
+    select undef, undef, undef, $term ? 0.2 : $server eq '' ? 5 : 1 unless $more;
+}
+save_positions() if $server ne '';

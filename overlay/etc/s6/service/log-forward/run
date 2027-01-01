@@ -1,0 +1,4 @@
+#!/bin/sh
+exec 2>&1
+# The logs go to a syslog server too (LOG_SERVER in machine.conf). Without one it only looks again later.
+exec /usr/lib/helmsman/log-forward
