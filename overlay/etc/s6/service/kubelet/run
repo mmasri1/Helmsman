@@ -1,5 +1,9 @@
 #!/bin/sh
 exec 2>&1
+# The kernel settings and modules of machine.conf, before any pod starts. Here and not in init, so
+# that a module that hangs holds up neither the other services nor SSH.
+timeout 60 helmsman-kernel boot || echo "kubelet: not all SYSCTLS and MODULES are in effect (helmsman-kernel status)"
+
 # No s6-rc, so order by hand: wait for containerd's socket.
 while [ ! -S /run/containerd/containerd.sock ]; do sleep 1; done
 

@@ -3,21 +3,30 @@
 #
 #   helmsman-kernel status   # what machine.conf asks for, and whether the running kernel has it
 #   helmsman-kernel apply    # load the modules and set the settings now, without a reboot
+#   helmsman-kernel boot     # run before the kubelet starts: the same, unless it took the node down before
+#   helmsman-kernel keep     # run by the doctor service two minutes later: the node stayed up with them
 #
 # They are SYSCTLS and MODULES in machine.conf (helmsman-config set), as the OS itself is read-only.
 # One that the kernel refuses is reported, and the others are still applied. What is taken out of
 # machine.conf keeps its value until the next reboot.
+#
+# A setting can take the whole machine down, for example huge pages that leave no memory for
+# anything else, and would do so again at every boot. So `boot` leaves a note, kernel.trying, that
+# goes away with `keep` or a clean shutdown. Found at the next boot, it becomes kernel.bad, and the
+# same settings are not applied at boot again until they change or `apply` is run.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 # HELMSMAN_ROOT prefixes every path (tests run this on the build host).
 R=${HELMSMAN_ROOT-}
+H=$R/var/lib/helmsman
 SYSCTL=$R/proc/sys
+DONE=$R/run/helmsman/kernel.done
 CONFIG=${HELMSMAN_CONFIG:-helmsman-config}
 MODPROBE=${HELMSMAN_MODPROBE:-modprobe}
 
 say() { echo "helmsman-kernel: $*"; }
-usage() { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # helmsman-config only passes on what is valid: no key leads out of /proc/sys.
 settings() { $CONFIG get SYSCTLS 2>/dev/null | tr , '\n' | sed 's/^ *//; s/ *$//' | grep . || true; }
@@ -52,10 +61,13 @@ EOF
   return $bad
 }
 
+wanted() { settings; modules; }
+is_bad() { [ -f "$H/kernel.bad" ] && [ "$(cat "$H/kernel.bad")" = "$(wanted)" ]; }
+
 cmd_status() {
   rc=0
-  all=$(settings; modules)
-  [ -n "$all" ] || { say "no SYSCTLS or MODULES set"; return 0; }
+  [ -n "$(wanted)" ] || { say "no SYSCTLS or MODULES set"; return 0; }
+  if is_bad; then rc=1; echo "skipped  the node went down with these settings: change them, or try again with helmsman-kernel apply"; fi
   for m in $(modules); do
     if loaded "$m"; then echo "ok       module $m"; else rc=1; echo "missing  module $m"; fi
   done
@@ -76,7 +88,24 @@ EOF
 }
 
 cmd_apply() {
-  [ -n "$(settings; modules)" ] || { say "no SYSCTLS or MODULES set"; return 0; }
+  [ -n "$(wanted)" ] || { say "no SYSCTLS or MODULES set"; return 0; }
+  rc=0; apply || rc=1
+  rm -f "$H/kernel.bad"   # the node is still there: the next boot may try them again
+  return $rc
+}
+
+cmd_boot() {
+  [ ! -e "$DONE" ] || return 0   # only the kubelet was restarted
+  mkdir -p "${DONE%/*}"; : > "$DONE"
+  [ ! -f "$H/kernel.trying" ] || mv "$H/kernel.trying" "$H/kernel.bad"
+  if [ -z "$(wanted)" ]; then rm -f "$H/kernel.bad"; return 0; fi
+  if is_bad; then
+    say "the node went down with these SYSCTLS and MODULES: not applied (helmsman-kernel status)"
+    return 1
+  fi
+  rm -f "$H/kernel.bad"
+  # On the disk before anything can go wrong; without the note there is no way back, so do not try.
+  { wanted > "$H/kernel.trying" && sync "$H/kernel.trying" "$H"; } || { say "cannot write to $H: not applied"; return 1; }
   apply
 }
 
@@ -84,5 +113,7 @@ cmd_apply() {
 case $1 in
   status) cmd_status ;;
   apply) cmd_apply ;;
+  boot) cmd_boot ;;
+  keep) rm -f "$H/kernel.trying" ;;
   *) usage ;;
 esac

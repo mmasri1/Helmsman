@@ -34,6 +34,7 @@ DRAIN=${HELMSMAN_DRAIN:-helmsman-drain}
 REGISTRY=${HELMSMAN_REGISTRY:-helmsman-registry}
 POD=${HELMSMAN_POD:-helmsman-pod}
 IMAGE=${HELMSMAN_IMAGE:-helmsman-image}
+KERNEL=${HELMSMAN_KERNEL:-helmsman-kernel}
 WATCHDOG=${HELMSMAN_WATCHDOG:-helmsman-watchdog}
 
 die() { echo "helmsman-doctor: $*" >&2; exit 1; }
@@ -264,6 +265,7 @@ watch_run() { "$@" & wait $!; }
 cmd_watch() {
   trap 'trap "" TERM; kill -TERM 0; exit 0' TERM
   watch_run sleep 120   # let the services and the cluster connection come up first
+  $KERNEL keep   # two minutes up: the kernel settings did not take the node down
   while :; do
     i=$($CONFIG get DOCTOR_INTERVAL 2>/dev/null); i=${i:-5}
     if [ "$i" = 0 ]; then watch_run sleep 300; continue; fi   # it may be switched on again
