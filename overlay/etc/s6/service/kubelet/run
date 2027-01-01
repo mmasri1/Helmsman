@@ -7,6 +7,10 @@ timeout 60 helmsman-kernel boot || echo "kubelet: not all SYSCTLS and MODULES ar
 # No s6-rc, so order by hand: wait for containerd's socket.
 while [ ! -S /run/containerd/containerd.sock ]; do sleep 1; done
 
+# Where /etc/resolv.conf points. The kubelet starts no pod without it, and nobody writes it on a
+# network without a name server, or with no network at all. (>> leaves what is there alone.)
+: >> /run/resolv.conf
+
 # Its static pods (helmsman-pod). Private: a manifest may hold passwords in its environment.
 mkdir -p -m 0700 /var/lib/helmsman/pods
 
