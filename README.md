@@ -19,6 +19,7 @@ A tiny, read-only Debian-based OS whose only job is to run Kubernetes pods.
 - Resets: take a node out of its cluster, or make the machine as new, with one command
 - Many nodes from one place: status, settings, and rolling reboots and updates over SSH, from your own machine
 - One image for every machine: per-machine settings are kept on `/var`
+- Kernel settings and modules per machine, for the pods that need them
 - Rotated service logs, key-only SSH, and a watchdog that resets a hung node
 
 ## Build and run
@@ -165,7 +166,7 @@ helmsman-doctor                      # every check, with what to do about each p
 helmsman-doctor bundle               # logs, settings and state in one .tar.gz
 ssh root@NODE helmsman-doctor bundle - > node.tar.gz
 ```
-It looks at the disk, memory, settings, network, clock, services, containerd, the images of `helmsman-image`, the kubelet, the cluster connection and its certificate, the pods of `helmsman-pod`, updates, and how the last boot ended. It changes nothing, and exits with 1 when a check failed.
+It looks at the disk, memory, settings, kernel settings, network, clock, services, containerd, the images of `helmsman-image`, the kubelet, the cluster connection and its certificate, the pods of `helmsman-pod`, updates, and how the last boot ended. It changes nothing, and exits with 1 when a check failed.
 
 The `doctor` service does the same every `DOCTOR_INTERVAL` minutes (default 5, `0` turns it off) and logs what changed (`helmsman-logs doctor`). On a joined node it also sets the node condition `HelmsmanHealthy`, so the whole cluster can be seen at once:
 ```sh
@@ -227,7 +228,7 @@ Configure the machine (applies on the next boot):
 helmsman-config set HOSTNAME=edge-7 ADDRESS=192.168.1.20/24 GATEWAY=192.168.1.1 DNS=192.168.1.1
 helmsman-config show
 ```
-Other keys: `INTERFACE`, `NTP`, `NODE_LABELS`, `NODE_TAINTS`, `LOG_MAX_MB`, `SSH_PORT`, `WATCHDOG_TIMEOUT`, `UPDATE_CHANNEL`, `UPDATE_INTERVAL`, `UPDATE_WINDOW`, `DRAIN_TIMEOUT`, `SHUTDOWN_TIMEOUT`, `DOCTOR_INTERVAL`, `GROW_DATA` (the update, drain, shutdown and doctor settings take effect the next time they are used, without a reboot). Without `ADDRESS` the node uses DHCP.
+Other keys: `INTERFACE`, `NTP`, `NODE_LABELS`, `NODE_TAINTS`, `LOG_MAX_MB`, `SSH_PORT`, `WATCHDOG_TIMEOUT`, `UPDATE_CHANNEL`, `UPDATE_INTERVAL`, `UPDATE_WINDOW`, `DRAIN_TIMEOUT`, `SHUTDOWN_TIMEOUT`, `DOCTOR_INTERVAL`, `SYSCTLS`, `MODULES` ([kernel settings](#kernel-settings-and-modules)), `GROW_DATA` (the update, drain, shutdown and doctor settings take effect the next time they are used, without a reboot). Without `ADDRESS` the node uses DHCP.
 
 Enable SSH by adding a key (nothing listens until you do):
 ```sh
@@ -240,6 +241,19 @@ helmsman-logs               # list services
 helmsman-logs kubelet -f    # follow one
 helmsman-watchdog status
 ```
+
+## Kernel settings and modules
+Some pods need more from the node's kernel than its defaults, like Elasticsearch, WireGuard or iSCSI storage:
+```sh
+helmsman-config set SYSCTLS=vm.max_map_count=262144,fs.inotify.max_user_instances=1024 MODULES=wireguard,iscsi_tcp
+helmsman-kernel apply                # now; at every boot it happens before the pods start
+helmsman-kernel status               # what is set, and what the kernel made of it
+```
+`set` replaces the whole list. Quote a value with spaces: `'SYSCTLS=net.ipv4.ip_local_port_range=1024 65000'`. What you take out keeps its value until the next reboot. Settings that Helmsman or the kubelet need, like `net.ipv4.ip_forward`, are refused.
+
+If the node goes down within about two minutes of applying them at boot, the next boot leaves them out, so a bad value does not keep a machine from starting. A power cut in that time looks the same. `helmsman-doctor` says so, and `helmsman-kernel apply` tries them again.
+
+Modules come from the image's own kernel. The default cloud kernel has fewer than the generic one (see [Physical machines](#physical-machines)).
 
 ## Settings baked into an image
 ```sh
